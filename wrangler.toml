@@ -17,7 +17,7 @@ binding = "DB"
 database_name = "nav-db-dev"
 # TODO: 用 `npx wrangler d1 create nav-db-dev` 创建开发库后，把返回的 database_id 填到这里。
 # 严禁填入生产库 ID（dc092882-5d08-487d-a6b3-403a0cbf9ced）。
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "18d447e3-3179-4121-a18a-fdf029eadf5f"
 
 [env.dev.vars]
 ALLOWED_ORIGINS = "http://localhost:8766,http://127.0.0.1:8766"
