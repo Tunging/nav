@@ -184,9 +184,10 @@
   }
 
   function loadApi() {
-    const base = { baseUrl: '', authed: false, lastError: '' };
+    const base = { baseUrl: 'https://nav-api.nav-dvw.workers.dev', authed: false, lastError: '' };
     try {
-      return { ...base, ...JSON.parse(localStorage.getItem(API_STORAGE_KEY) || '{}') };
+      const saved = JSON.parse(localStorage.getItem(API_STORAGE_KEY) || '{}');
+      return { ...base, ...saved, baseUrl: saved.baseUrl || base.baseUrl };
     } catch (_) {
       return base;
     }

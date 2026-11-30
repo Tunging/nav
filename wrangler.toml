@@ -2,11 +2,12 @@ name = "nav-api"
 main = "worker/index.js"
 compatibility_date = "2026-11-30"
 account_id = "4c947e1c1f021d1b0a814279f2fea1eb"
+workers_dev = true
 
 [[d1_databases]]
 binding = "DB"
 database_name = "nav-db"
-database_id = "00000000000000000000000000000000"
+database_id = "dc092882-5d08-487d-a6b3-403a0cbf9ced"
 
 [vars]
 ALLOWED_ORIGINS = "https://nav.dvwwork.xyz,https://tunging.github.io,http://127.0.0.1:8766,http://localhost:8766"
