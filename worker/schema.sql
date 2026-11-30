@@ -35,4 +35,6 @@ CREATE TABLE IF NOT EXISTS meta (
   value TEXT NOT NULL
 );
 
+-- meta 中的 session:<token哈希> 行用于登录会话，value 为 {"exp": 过期毫秒时间戳}；
+-- 登出会删除对应行，无需单独建表或迁移。
 INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '1');

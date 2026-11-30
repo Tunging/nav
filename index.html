@@ -7,7 +7,7 @@
   <meta name="description" content="以 Cloudflare D1 为数据源的个性化新标签页导航站">
   <title>WeTab 新标签页</title>
   <link rel="icon" href="assets/favicon.png">
-  <link rel="stylesheet" href="styles.css?v=20261130d5">
+  <link rel="stylesheet" href="styles.css?v=20261130d6">
 </head>
 <body>
   <div class="wallpaper" id="wallpaper"></div>
@@ -55,6 +55,11 @@
     </form>
     <div class="engine-menu" id="engineMenu" hidden></div>
 
+    <div class="mobile-category">
+      <label class="sr-only" for="mobileCategory">切换分类</label>
+      <select id="mobileCategory" aria-label="切换分类"></select>
+    </div>
+
     <div class="board-scroll" id="boardScroll">
       <div class="board" id="board"></div>
     </div>
@@ -68,6 +73,6 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <input type="file" id="importFile" accept="application/json,.json" hidden>
 
-  <script src="app.js?v=20261130d5" defer></script>
+  <script src="app.js?v=20261130d7" defer></script>
 </body>
 </html>

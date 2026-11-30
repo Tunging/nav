@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # 仓库没有 package-lock.json，因此不使用 npm ci；项目零 npm 依赖，无需 npm install
+      - name: 语法检查
+        run: npm run check
+
+      - name: 运行测试
+        run: npm test
+
+      # 可选（不实际部署、不依赖真实密钥）：npx wrangler deploy --dry-run --env production

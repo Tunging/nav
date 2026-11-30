@@ -1,17 +1,39 @@
+# WeTab 导航站 API（Cloudflare Worker + D1）
+# 注意：绑定（vars / d1_databases）不会被环境继承，因此每个环境都必须单独声明；
+# 顶层只保留通用配置，避免开发误连生产库。
+
 name = "nav-api"
 main = "worker/index.js"
 compatibility_date = "2026-11-30"
 account_id = "4c947e1c1f021d1b0a814279f2fea1eb"
 workers_dev = true
 
-[[d1_databases]]
-binding = "DB"
-database_name = "nav-db"
-database_id = "dc092882-5d08-487d-a6b3-403a0cbf9ced"
+# 开发环境：只允许本机静态站访问，数据库必须是独立的开发库。
+[env.dev]
+name = "nav-api-dev"
 
-[vars]
-ALLOWED_ORIGINS = "https://nav.dvwwork.xyz,https://tunging.github.io,http://127.0.0.1:8766,http://localhost:8766"
+[[env.dev.d1_databases]]
+binding = "DB"
+database_name = "nav-db-dev"
+# TODO: 用 `npx wrangler d1 create nav-db-dev` 创建开发库后，把返回的 database_id 填到这里。
+# 严禁填入生产库 ID（dc092882-5d08-487d-a6b3-403a0cbf9ced）。
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[env.dev.vars]
+ALLOWED_ORIGINS = "http://localhost:8766,http://127.0.0.1:8766"
+
+# 生产环境：沿用现有线上 Worker 名称、D1 数据库与域名白名单。
+[env.production]
+name = "nav-api"
 
 # 如需改用自定义 API 域名，创建后取消注释并替换 zone_id：
 # zone_id = "249de7a4fdd2bc2e1593c45bcc5c11c3"
 # route = { pattern = "api.dvwwork.xyz/*", zone_id = "249de7a4fdd2bc2e1593c45bcc5c11c3" }
+
+[[env.production.d1_databases]]
+binding = "DB"
+database_name = "nav-db"
+database_id = "dc092882-5d08-487d-a6b3-403a0cbf9ced"
+
+[env.production.vars]
+ALLOWED_ORIGINS = "https://nav.dvwwork.xyz,https://tunging.github.io,http://127.0.0.1:8766,http://localhost:8766"

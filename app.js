@@ -4,6 +4,8 @@
   const DATA_KEY = 'wetab-nav:data:v1';
   const UI_KEY = 'wetab-nav:ui:v1';
   const API_STORAGE_KEY = 'wetab-nav:api:v1';
+  const TOKEN_STORAGE_KEY = 'wetab-nav:session-token:v1';
+  const DIRTY_KEY = 'wetab-nav:dirty:v1';
 
   const ENGINES = [
     { id: 'baidu', name: '百度', mark: '百', color: '#ff4d4f', url: 'https://www.baidu.com/s?wd={q}' },
@@ -25,15 +27,35 @@
     modalRoot: document.getElementById('modalRoot'),
     toast: document.getElementById('toast'),
     importFile: document.getElementById('importFile'),
-    editToggle: document.getElementById('editToggle')
+    editToggle: document.getElementById('editToggle'),
+    mobileCategory: document.getElementById('mobileCategory')
   };
 
   let data = loadData();
   let ui = loadUI();
   let api = loadApi();
+  let dataDirty = loadDirty();
+  let pendingImportPush = false;
   let apiTimer = null;
   let toastTimer = null;
   let dragId = null;
+
+  function storageGet(key) {
+    try { return localStorage.getItem(key); } catch (_) { return null; }
+  }
+
+  function storageSet(key, value) {
+    try { localStorage.setItem(key, value); } catch (_) { /* 存储被禁用时仅保留内存态 */ }
+  }
+
+  function loadDirty() {
+    return storageGet(DIRTY_KEY) === '1';
+  }
+
+  function markDirty(next) {
+    dataDirty = Boolean(next);
+    storageSet(DIRTY_KEY, dataDirty ? '1' : '0');
+  }
 
   function uid() {
     return 'c-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
@@ -48,18 +70,43 @@
       .replace(/'/g, '&#39;');
   }
 
+  const HEX_COLOR = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+
   function safeColor(value) {
-    return /^#[0-9a-fA-F]{3,8}$/.test(value || '') ? value : '#5b7cfa';
+    return HEX_COLOR.test(String(value || '').trim()) ? String(value).trim() : '#5b7cfa';
   }
 
+  // 无协议输入（如 example.com、localhost:3000）按 https 处理，其他协议一律拒绝
   function safeUrl(value) {
-    if (!value) return null;
+    const raw = String(value == null ? '' : value).trim();
+    if (!raw) return null;
+    let candidate = raw;
+    if (/^\/\//.test(candidate)) {
+      candidate = 'https:' + candidate;
+    } else if (!/^https?:\/\//i.test(candidate)) {
+      if (/^[a-zA-Z][a-zA-Z\d+.-]*:/.test(candidate)) return null;
+      candidate = 'https://' + candidate;
+    }
     try {
-      const u = new URL(value, location.href);
+      const u = new URL(candidate, location.href);
       return ['http:', 'https:'].includes(u.protocol) ? u.href : null;
     } catch (_) {
       return null;
     }
+  }
+
+  function isPlainObject(value) {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  function gridNumber(value, fallback) {
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 1 ? Math.round(n) : fallback;
+  }
+
+  function summarizeError(err) {
+    const message = String((err && err.message) || err || '未知错误');
+    return /failed to fetch|networkerror|network request failed|load failed/i.test(message) ? '网络不可达' : message;
   }
 
   function linkCard(id, name, url, mark, color, category) {
@@ -153,22 +200,76 @@
 
   function normalize(raw) {
     const base = defaultData();
-    if (!raw || typeof raw !== 'object') return base;
+    if (!isPlainObject(raw)) return base;
     const out = { ...base, ...raw };
-    out.wallpaper = { ...base.wallpaper, ...(raw.wallpaper || {}) };
-    out.anniversary = { ...base.anniversary, ...(raw.anniversary || {}) };
-    out.weather = { ...base.weather, ...(raw.weather || {}) };
-    out.categories = Array.isArray(raw.categories) && raw.categories.length ? raw.categories : base.categories;
-    out.hotSearch = Array.isArray(raw.hotSearch) ? raw.hotSearch : base.hotSearch;
-    out.cards = Array.isArray(raw.cards) ? raw.cards.map(c => ({ cols: 1, rows: 1, category: 'home', ...c })) : base.cards;
-    if (!out.categories.some(c => c.id === 'home')) out.categories.unshift({ id: 'home', name: '主页' });
-    out.cards.forEach(c => { if (!c.id) c.id = uid(); });
+    out.engine = ENGINES.some(e => e.id === raw.engine) ? raw.engine : base.engine;
+    out.wallpaper = { ...base.wallpaper, ...(isPlainObject(raw.wallpaper) ? raw.wallpaper : {}) };
+    out.wallpaper.blur = Math.min(20, Math.max(0, Number(out.wallpaper.blur) || 0));
+    out.wallpaper.dim = Math.min(.6, Math.max(0, Number(out.wallpaper.dim) || 0));
+    out.anniversary = { ...base.anniversary, ...(isPlainObject(raw.anniversary) ? raw.anniversary : {}) };
+    out.weather = { ...base.weather, ...(isPlainObject(raw.weather) ? raw.weather : {}) };
+
+    // 分类：逐项过滤 null / 非对象，补全 id / name，并去重
+    const cats = [];
+    (Array.isArray(raw.categories) ? raw.categories.filter(isPlainObject) : []).forEach(c => {
+      const id = String(c.id || '').trim() || uid();
+      if (cats.some(x => x.id === id)) return;
+      cats.push({ id, name: String(c.name || '').trim() || '未命名分类' });
+    });
+    if (!cats.length) base.categories.forEach(c => cats.push({ ...c }));
+    if (!cats.some(c => c.id === 'home')) cats.unshift({ id: 'home', name: '主页' });
+    out.categories = cats;
+
+    // 热搜：逐项过滤并补全标题 / 网址
+    if (Array.isArray(raw.hotSearch)) {
+      out.hotSearch = raw.hotSearch.filter(isPlainObject).map(h => {
+        const title = String(h.title || '').trim() || '热搜';
+        const url = safeUrl(h.url) || 'https://www.baidu.com/s?wd=' + encodeURIComponent(title);
+        return { title, url };
+      });
+    } else {
+      out.hotSearch = base.hotSearch.map(h => ({ ...h }));
+    }
+
+    // 卡片：逐项过滤并补全 id / type / category / cols / rows，文件夹子项单独校验
+    if (Array.isArray(raw.cards)) {
+      out.cards = raw.cards.filter(isPlainObject).map(c => {
+        const type = String(c.type || 'link');
+        const id = String(c.id || '').trim() || uid();
+        let category = String(c.category || '').trim() || 'home';
+        if (!cats.some(x => x.id === category)) category = 'home';
+        const card = { id, type, category, cols: gridNumber(c.cols, 1), rows: gridNumber(c.rows, 1) };
+        ['style', 'title', 'subtitle', 'cta', 'mark'].forEach(key => {
+          if (c[key] != null) card[key] = String(c[key]);
+        });
+        if (c.color != null) card.color = safeColor(c.color);
+        if (c.url != null) {
+          const url = safeUrl(c.url);
+          if (url) card.url = url;
+        }
+        if (type === 'folder') {
+          card.title = card.title || '文件夹';
+          card.items = (Array.isArray(c.items) ? c.items.filter(isPlainObject) : []).map(item => {
+            const name = String(item.name || '').trim() || '应用';
+            return {
+              name,
+              url: safeUrl(item.url) || '',
+              mark: String(item.mark || name.slice(0, 1)),
+              color: safeColor(item.color)
+            };
+          });
+        }
+        return card;
+      });
+    } else {
+      out.cards = base.cards.map(c => ({ ...c }));
+    }
     return out;
   }
 
   function loadData() {
     try {
-      const raw = localStorage.getItem(DATA_KEY);
+      const raw = storageGet(DATA_KEY);
       return raw ? normalize(JSON.parse(raw)) : defaultData();
     } catch (_) {
       return defaultData();
@@ -176,8 +277,10 @@
   }
 
   function loadUI() {
+    // 编辑模式是临时状态，刷新后一律回到浏览模式
     try {
-      return { editMode: false, activeCategory: 'home', ...JSON.parse(localStorage.getItem(UI_KEY) || '{}') };
+      const saved = JSON.parse(storageGet(UI_KEY) || '{}');
+      return { editMode: false, activeCategory: String(saved.activeCategory || 'home') };
     } catch (_) {
       return { editMode: false, activeCategory: 'home' };
     }
@@ -186,24 +289,57 @@
   function loadApi() {
     const base = { baseUrl: 'https://nav-api.nav-dvw.workers.dev', authed: false, token: '', lastError: '' };
     try {
-      const saved = JSON.parse(localStorage.getItem(API_STORAGE_KEY) || '{}');
-      return { ...base, ...saved, baseUrl: saved.baseUrl || base.baseUrl };
+      const saved = JSON.parse(storageGet(API_STORAGE_KEY) || '{}');
+      // 只恢复 API 地址；登录态一律由服务端校验，token 只放会话级存储
+      return {
+        ...base,
+        baseUrl: saved.baseUrl || base.baseUrl,
+        token: sessionStorage.getItem(TOKEN_STORAGE_KEY) || ''
+      };
     } catch (_) {
       return base;
     }
   }
 
   function saveApi() {
-    localStorage.setItem(API_STORAGE_KEY, JSON.stringify(api));
+    // 不把 authed / token / lastError 写入 localStorage：
+    // 刷新页面后一律重新校验，避免"显示已登录但实际失效"的残留状态
+    try {
+      storageSet(API_STORAGE_KEY, JSON.stringify({ baseUrl: api.baseUrl }));
+      if (api.token) sessionStorage.setItem(TOKEN_STORAGE_KEY, api.token);
+      else sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    } catch (_) { /* 存储被禁用时仅保留内存态 */ }
+  }
+
+  function setAuthed(next) {
+    api.authed = next;
+    if (!next) {
+      api.token = '';
+      api.lastError = '';
+    }
+    saveApi();
+    updateApiStatus();
+  }
+
+  // 换服务地址即换凭据归属，必须清掉旧地址的 token，避免把凭证发给陌生服务
+  function setApiBase(next) {
+    const value = String(next || '').trim();
+    if (value === api.baseUrl) return;
+    api.baseUrl = value;
+    setAuthed(false);
   }
 
   function saveData(options) {
-    localStorage.setItem(DATA_KEY, JSON.stringify(data));
-    if (!(options && options.skipApi) && api.baseUrl && api.authed) scheduleApiSave();
+    const opts = options || {};
+    storageSet(DATA_KEY, JSON.stringify(data));
+    if (opts.markDirty !== false) markDirty(true);
+    if (!opts.skipApi && api.baseUrl && api.authed) scheduleApiSave();
   }
 
   function saveUI() {
-    localStorage.setItem(UI_KEY, JSON.stringify(ui));
+    // 持久化时剔除 editMode，避免刷新后仍停留在编辑模式
+    const { editMode, ...persisted } = ui;
+    storageSet(UI_KEY, JSON.stringify(persisted));
   }
 
   async function apiFetch(path, options) {
@@ -217,11 +353,8 @@
       credentials: 'include',
       body: opts.body === undefined ? undefined : JSON.stringify(opts.body)
     });
-    if (response.status === 401) {
-      api.authed = false;
-      api.token = '';
-      saveApi();
-    }
+    // 登录接口的 401 只是密码错误，不能清掉当前已有效的 token
+    if (response.status === 401 && path !== '/api/login') setAuthed(false);
     if (!response.ok) {
       let message = '';
       try { message = (await response.json()).error || ''; } catch (_) { /* ignore */ }
@@ -231,40 +364,60 @@
   }
 
   async function loadFromApi(showToast) {
-    if (!api.baseUrl) return;
+    // 拉取前取消待写队列，避免覆盖刚拉取的数据后又把旧数据 PUT 回去
+    clearTimeout(apiTimer);
+    apiTimer = null;
+    if (!api.baseUrl) {
+      api.lastError = '未配置 Cloudflare API 地址';
+      updateApiStatus();
+      return false;
+    }
+    if (dataDirty && !window.confirm('本地有尚未同步到 D1 的改动，继续拉取会用 D1 数据覆盖本地缓存。确定继续吗？')) {
+      api.lastError = '已跳过拉取：本地有未同步改动';
+      updateApiStatus();
+      return false;
+    }
     try {
       const state = await apiFetch('/api/state');
       data = normalize(state);
-      localStorage.setItem(DATA_KEY, JSON.stringify(data));
-      api.authed = true;
+      storageSet(DATA_KEY, JSON.stringify(data));
+      markDirty(false);
       api.lastError = '';
       saveApi();
       renderAll();
       updateApiStatus();
       if (showToast) toast('已从 D1 加载数据');
+      return true;
     } catch (err) {
-      if (showToast) {
-        api.lastError = err.message;
-        toast(err.message, true);
-      }
+      // 静默拉取也记录错误，但不弹 toast；401 已由 apiFetch 统一清除登录态
+      api.lastError = err.message;
       saveApi();
       updateApiStatus();
+      if (showToast) toast(summarizeError(err), true);
+      return false;
     }
   }
 
   async function saveToApi(auto) {
-    if (!api.baseUrl || !api.authed) return;
+    if (!api.baseUrl || !api.authed) return false;
+    clearTimeout(apiTimer);
+    apiTimer = null;
     try {
       await apiFetch('/api/state', { method: 'PUT', body: data });
       api.lastError = '';
+      markDirty(false);
       saveApi();
       updateApiStatus();
       if (auto) toast('已自动保存到 D1');
+      return true;
     } catch (err) {
+      // 网络失败摘要进入状态栏；自动保存失败相同错误时不重复弹 toast
+      const repeated = Boolean(auto && api.lastError === err.message);
       api.lastError = err.message;
       saveApi();
       updateApiStatus();
-      toast(err.message, true);
+      if (!repeated) toast(summarizeError(err), true);
+      return false;
     }
   }
 
@@ -314,17 +467,34 @@
 
   function renderCategories() {
     el.categoryNav.innerHTML = data.categories.map(c =>
-      '<button type="button" data-category="' + esc(c.id) + '" class="' + (c.id === ui.activeCategory ? 'active' : '') + '">' + esc(c.name) + '</button>'
+      '<button type="button" tabindex="0" data-category="' + esc(c.id) + '" class="' + (c.id === ui.activeCategory ? 'active' : '') +
+      '" aria-label="切换到' + esc(c.name) + '" aria-pressed="' + (c.id === ui.activeCategory ? 'true' : 'false') + '">' + esc(c.name) + '</button>'
     ).join('');
+    // 小屏隐藏侧边分类栏，用下拉框提供同等功能
+    if (el.mobileCategory) {
+      el.mobileCategory.innerHTML = data.categories.map(c =>
+        '<option value="' + esc(c.id) + '">' + esc(c.name) + '</option>'
+      ).join('');
+      el.mobileCategory.value = ui.activeCategory;
+    }
   }
 
-  function daysSince(dateStr) {
+  function activateCategory(id) {
+    if (!data.categories.some(c => c.id === id)) return;
+    ui.activeCategory = id;
+    saveUI();
+    renderCategories();
+    renderBoard();
+  }
+
+  // 返回今天减去目标日期的天数；负数表示日期在未来
+  function dayDiff(dateStr) {
     const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr || '');
     if (!match) return 0;
     const then = Date.UTC(+match[1], +match[2] - 1, +match[3]);
     const now = new Date();
     const today = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
-    return Math.max(0, Math.floor((today - then) / 86400000));
+    return Math.floor((today - then) / 86400000);
   }
 
   function cardOps(card) {
@@ -341,9 +511,13 @@
         const info = data.anniversary;
         const parts = String(info.date || '').split('-');
         const dateText = parts.length === 3 ? parts[0] + '年' + Number(parts[1]) + '月' + Number(parts[2]) + '日' : info.date;
+        const diff = dayDiff(info.date);
+        const count = Math.abs(diff).toLocaleString('zh-CN');
+        const unit = diff < 0 ? '天后' : '天';
+        const label = diff < 0 ? '距离纪念日还有' + count + '天' : '已累计' + count + '天';
         return '<div class="anniversary-inner">' +
           '<h2>' + esc(info.title) + '</h2>' +
-          '<div><div class="anniversary-count"><strong>' + daysSince(info.date).toLocaleString('zh-CN') + '</strong><span>天</span></div>' +
+          '<div><div class="anniversary-count" aria-label="' + esc(label) + '"><strong>' + count + '</strong><span>' + unit + '</span></div>' +
           '<div class="anniversary-date">' + esc(dateText) + '</div></div>' +
           '</div>' +
           '<div class="anniversary-clock"><div class="clock-time" data-clock>--:--</div></div>';
@@ -351,14 +525,14 @@
       case 'promo':
         return '<h3>' + esc(card.title) + '</h3><p>' + esc(card.subtitle) + '</p><span class="promo-cta">' + esc(card.cta || 'Start') + '</span>';
       case 'hot':
-        return '<div class="hot-head"><strong>百度</strong><span>热搜 ‹ ›</span></div>' +
+        return '<div class="hot-head"><strong>百度热搜</strong></div>' +
           '<ol class="hot-list">' + data.hotSearch.slice(0, 5).map((h, i) =>
-            '<li data-hot-url="' + esc(h.url || '') + '"><i>' + (i + 1) + '</i><span>' + esc(h.title) + '</span></li>'
+            '<li tabindex="0" role="button" aria-label="打开热搜：' + esc(h.title) + '" data-hot-url="' + esc(h.url || '') + '"><i>' + (i + 1) + '</i><span>' + esc(h.title) + '</span></li>'
           ).join('') + '</ol>';
       case 'folder':
         return '<div class="folder-head"><strong>' + esc(card.title || '文件夹') + '</strong><span>' + (card.items || []).length + ' 个应用</span></div>' +
           '<div class="folder-grid">' + (card.items || []).map(item =>
-            '<div class="folder-app" data-app-url="' + esc(item.url || '') + '"><i style="background:' + safeColor(item.color) + '">' + esc(item.mark) + '</i><span>' + esc(item.name) + '</span></div>'
+            '<div class="folder-app" tabindex="0" role="button" aria-label="打开应用：' + esc(item.name) + '" data-app-url="' + esc(item.url || '') + '"><i style="background:' + safeColor(item.color) + '">' + esc(item.mark) + '</i><span>' + esc(item.name) + '</span></div>'
           ).join('') + '</div>';
       case 'mini':
         return '<h3>' + esc(card.title) + '</h3><p>' + esc(card.subtitle) + '</p><span class="mini-tag">' + esc(card.title) + '</span>';
@@ -383,11 +557,20 @@
     }
   }
 
+  function cardLabel(card) {
+    const names = { anniversary: '纪念日', hot: '百度热搜', folder: '应用文件夹', calendar: '日历', weather: '天气' };
+    const name = card.title || names[card.type] || '网址';
+    if (ui.editMode) return '编辑模式：' + name;
+    const actionable = card.url || card.type === 'hot' || card.type === 'folder';
+    return name + (actionable ? '，按回车打开' : '');
+  }
+
   function renderBoard() {
     const cards = data.cards.filter(c => c.category === ui.activeCategory);
     el.board.innerHTML = cards.map(card => {
       const classes = ['card', 'card--' + card.type, card.style || ''].filter(Boolean).join(' ');
       return '<div class="' + esc(classes) + '" data-id="' + esc(card.id) + '" data-cols="' + Number(card.cols || 1) + '" data-rows="' + Number(card.rows || 1) + '"' +
+        ' tabindex="0" role="button" aria-label="' + esc(cardLabel(card)) + '"' +
         ' style="--cols:' + Number(card.cols || 1) + ';--rows:' + Number(card.rows || 1) + '"' +
         (ui.editMode ? ' draggable="true"' : '') + '>' +
         cardOps(card) + cardInner(card) + '</div>';
@@ -418,10 +601,36 @@
   function updateApiStatus() {
     const node = document.getElementById('apiStatus');
     if (!node) return;
-    const error = api.lastError && !/Failed to fetch/i.test(api.lastError) ? api.lastError : '';
+    // 网络错误不再被过滤，给出可读摘要
+    const error = api.lastError ? summarizeError(api.lastError) : '';
     node.textContent = 'API：' + (api.baseUrl || '未配置') + ' · 状态：' + (api.authed ? '已登录' : '未登录') +
       (error ? '\n最近错误：' + error : '');
     node.className = 'status' + (error ? ' error' : (api.authed ? ' ok' : ''));
+  }
+
+  function setFieldError(form, name, message) {
+    const node = form.querySelector('[data-error="' + name + '"]');
+    if (node) {
+      node.textContent = message || '';
+      node.hidden = !message;
+    }
+    if (message && form.elements[name] && form.elements[name].focus) form.elements[name].focus();
+  }
+
+  // 登录 / 拉取成功后把表单同步为最新 data，避免随后保存把旧值写回 D1
+  function fillSettingsForm(form) {
+    if (!form) return;
+    const set = (name, value) => { if (form.elements[name]) form.elements[name].value = value; };
+    set('engine', data.engine);
+    set('wallpaperStyle', data.wallpaper.style);
+    set('blur', data.wallpaper.blur);
+    set('dim', data.wallpaper.dim);
+    set('annivTitle', data.anniversary.title);
+    set('annivDate', data.anniversary.date);
+    set('city', data.weather.city);
+    set('weather', [data.weather.temp, data.weather.condition, data.weather.range].filter(Boolean).join(' '));
+    set('hot', data.hotSearch.map(h => h.title + (h.url ? '|' + h.url : '')).join('\n'));
+    set('apiBase', api.baseUrl);
   }
 
   function exportData() {
@@ -458,10 +667,12 @@
       '<div class="field"><label>纪念日日期（YYYY-MM-DD）</label><input name="annivDate" value="' + esc(data.anniversary.date) + '"></div>' +
       '<div class="field"><label>天气城市</label><input name="city" value="' + esc(data.weather.city) + '"></div>' +
       '<div class="field"><label>天气（温度 / 状况 / 范围，用空格分隔）</label><input name="weather" value="' + esc(data.weather.temp + ' ' + data.weather.condition + ' ' + data.weather.range) + '"></div>' +
-      '<div class="field full"><label>百度热搜（每行一条，可用 标题|网址 指定链接）</label><textarea name="hot">' + esc(hotText) + '</textarea></div>' +
+      '<div class="field full"><label>百度热搜（每行一条，可用 标题|网址 指定链接）</label><textarea name="hot">' + esc(hotText) + '</textarea>' +
+      '<span class="field-error" data-error="hot" hidden></span></div>' +
       '</div></div>' +
       '<div class="section"><h3>Cloudflare D1</h3><div class="grid2">' +
-      '<div class="field full"><label>Worker API 地址</label><input name="apiBase" value="' + esc(api.baseUrl) + '" placeholder="https://nav-api-xxx.workers.dev"></div>' +
+      '<div class="field full"><label>Worker API 地址</label><input name="apiBase" value="' + esc(api.baseUrl) + '" placeholder="https://nav-api-xxx.workers.dev">' +
+      '<span class="field-error" data-error="apiBase" hidden></span></div>' +
       '<div class="field full"><label>管理员密码（仅登录时使用，不保存）</label><input name="adminPassword" type="password" placeholder="输入后点击登录 D1" autocomplete="off"></div>' +
       '</div>' +
       '<div id="apiStatus" class="status"></div>' +
@@ -471,26 +682,55 @@
       '<button type="button" class="btn" data-api="push">保存到 D1</button>' +
       '<button type="button" class="btn" data-api="logout">退出登录</button>' +
       '</div>' +
-      '<p class="hint">登录使用 HttpOnly Cookie，密码不会写入浏览器。登录后本地改动会自动保存到 D1。</p>' +
+      '<p class="hint">登录使用 Bearer Token / Cookie，密码不会写入浏览器。登录后本地改动会自动保存到 D1。</p>' +
       '</div>' +
       '<div class="section"><h3>数据备份</h3>' +
       '<div class="actions">' +
       '<button type="button" class="btn" data-action="export">导出 JSON</button>' +
-      '<button type="button" class="btn" data-action="import">导入 JSON</button>' +
-      '<button type="button" class="btn btn-danger" data-action="reset">恢复默认</button>' +
+      '<button type="button" class="btn" data-action="import">导入 JSON（仅本地）</button>' +
+      '<button type="button" class="btn" data-action="import-push">导入并覆盖 D1</button>' +
+      '<button type="button" class="btn btn-danger" data-action="reset">恢复默认（仅本地）</button>' +
+      '<button type="button" class="btn btn-danger" data-action="reset-push">恢复默认并覆盖 D1</button>' +
       '</div>' +
-      '<p class="hint">导出/导入用于手动备份或迁移；日常数据以 D1 为准。</p>' +
+      '<p class="hint">导入 / 恢复默认默认只修改本地缓存，不会写入 D1；需要覆盖 D1 时请使用对应的覆盖按钮并二次确认。</p>' +
       '</div>' +
       '<div class="actions"><button type="submit" class="btn btn-primary">保存设置</button><button type="button" class="btn" data-close>取消</button></div>' +
       '</form>'
     );
 
     updateApiStatus();
-
     const form = document.getElementById('settingsForm');
+    fillSettingsForm(form);
+
     form.addEventListener('submit', event => {
       event.preventDefault();
       const fd = new FormData(form);
+      const baseRaw = String(fd.get('apiBase') || '').trim();
+      const baseUrl = baseRaw ? safeUrl(baseRaw) : '';
+      if (baseRaw && !baseUrl) {
+        setFieldError(form, 'apiBase', 'API 地址无效，请输入 http(s) 网址或域名');
+        return;
+      }
+      setFieldError(form, 'apiBase', '');
+
+      const hotLines = [];
+      let badLine = 0;
+      String(fd.get('hot') || '').split('\n').forEach((line, index) => {
+        const text = line.trim();
+        if (!text) return;
+        const parts = text.split('|');
+        const title = parts[0].trim() || '热搜';
+        const rawUrl = parts.slice(1).join('|').trim();
+        const url = rawUrl ? safeUrl(rawUrl) : 'https://www.baidu.com/s?wd=' + encodeURIComponent(title);
+        if (!url) badLine = index + 1;
+        hotLines.push({ title, url: url || '' });
+      });
+      if (badLine) {
+        setFieldError(form, 'hot', '第 ' + badLine + ' 行网址无效，请填写完整网址（如 https://example.com 或 example.com）');
+        return;
+      }
+      setFieldError(form, 'hot', '');
+
       data.engine = String(fd.get('engine') || 'baidu');
       data.wallpaper.style = String(fd.get('wallpaperStyle') || 'hill');
       data.wallpaper.blur = Math.min(20, Math.max(0, Number(fd.get('blur')) || 0));
@@ -504,12 +744,8 @@
         condition: weatherParts[1] || '晴',
         range: weatherParts.slice(2).join(' ') || ''
       };
-      data.hotSearch = String(fd.get('hot') || '').split('\n').map(line => line.trim()).filter(Boolean).map(line => {
-        const parts = line.split('|');
-        return { title: parts[0].trim(), url: (parts[1] || '').trim() || 'https://www.baidu.com/s?wd=' + encodeURIComponent(parts[0].trim()) };
-      });
-      api.baseUrl = String(fd.get('apiBase') || '').trim();
-      saveApi();
+      data.hotSearch = hotLines;
+      setApiBase((baseUrl || '').replace(/\/$/, ''));
       saveData();
       renderAll();
       closeModal();
@@ -519,43 +755,65 @@
     form.querySelectorAll('[data-api]').forEach(btn => {
       btn.addEventListener('click', async () => {
         const fd = new FormData(form);
-        api.baseUrl = String(fd.get('apiBase') || '').trim();
+        const baseRaw = String(fd.get('apiBase') || '').trim();
+        if (baseRaw) {
+          const parsedBase = safeUrl(baseRaw);
+          if (!parsedBase) {
+            setFieldError(form, 'apiBase', 'API 地址无效，请输入 http(s) 网址或域名');
+            return;
+          }
+          setApiBase(parsedBase.replace(/\/$/, ''));
+        }
         const password = String(fd.get('adminPassword') || '');
-        saveApi();
         btn.disabled = true;
         try {
           if (btn.dataset.api === 'login') {
+            if (!api.baseUrl) throw new Error('请先填写 Worker API 地址');
             if (!password) throw new Error('请输入管理员密码');
             const result = await apiFetch('/api/login', { method: 'POST', body: { password } });
+            // token 先落会话存储，只有 loadFromApi 返回 true 才认定登录成功
             api.token = result.token || '';
-            api.authed = true;
             saveApi();
-            await loadFromApi(false);
+            form.elements.adminPassword.value = '';
+            const loaded = await loadFromApi(false);
+            if (!loaded) {
+              api.authed = false;
+              updateApiStatus();
+              toast(/跳过/.test(api.lastError || '') ? '已登录，但保留了本地数据（未拉取 D1）' : '已登录，但无法读取 D1 数据，请稍后重试', true);
+              return;
+            }
+            api.authed = true;
             api.lastError = '';
             saveApi();
             updateApiStatus();
+            fillSettingsForm(form);
             toast('已登录 D1');
           } else if (btn.dataset.api === 'logout') {
-            await apiFetch('/api/logout', { method: 'POST' });
-            api.authed = false;
-            api.token = '';
-            saveApi();
-            updateApiStatus();
+            clearTimeout(apiTimer);
+            apiTimer = null;
+            try {
+              await apiFetch('/api/logout', { method: 'POST' });
+            } finally {
+              setAuthed(false);
+            }
             toast('已退出 D1');
           } else if (btn.dataset.api === 'pull') {
-            await loadFromApi(true);
-            updateApiStatus();
+            const loaded = await loadFromApi(true);
+            if (loaded) {
+              api.authed = true;
+              saveApi();
+              updateApiStatus();
+              fillSettingsForm(form);
+            }
           } else if (btn.dataset.api === 'push') {
             if (!api.authed) throw new Error('请先登录 D1');
-            await saveToApi(false);
-            updateApiStatus();
-            toast('已保存到 D1');
+            const ok = await saveToApi(false);
+            if (ok) toast('已保存到 D1');
           }
         } catch (err) {
           api.lastError = err.message;
-          saveApi();
           updateApiStatus();
-          toast(err.message, true);
+          toast(summarizeError(err), true);
         } finally {
           btn.disabled = false;
         }
@@ -563,20 +821,43 @@
     });
 
     form.querySelector('[data-action="export"]').addEventListener('click', exportData);
-    form.querySelector('[data-action="import"]').addEventListener('click', () => el.importFile.click());
+    form.querySelector('[data-action="import"]').addEventListener('click', () => {
+      pendingImportPush = false;
+      el.importFile.click();
+    });
+    form.querySelector('[data-action="import-push"]').addEventListener('click', () => {
+      if (!api.authed) { toast('请先登录 D1', true); return; }
+      pendingImportPush = true;
+      el.importFile.click();
+    });
     form.querySelector('[data-action="reset"]').addEventListener('click', () => {
-      if (!window.confirm('恢复默认会清空当前浏览器的所有自定义数据，确定继续吗？')) return;
+      if (!window.confirm('恢复默认只会重置本浏览器的本地缓存，不会覆盖 D1。确定继续吗？')) return;
+      clearTimeout(apiTimer);
+      apiTimer = null;
       data = defaultData();
-      saveData();
+      saveData({ skipApi: true });
       renderAll();
       closeModal();
-      toast('已恢复默认数据');
+      toast('已恢复默认数据（仅本地，未同步 D1）');
+    });
+    form.querySelector('[data-action="reset-push"]').addEventListener('click', async () => {
+      if (!api.authed) { toast('请先登录 D1', true); return; }
+      if (!window.confirm('这会先重置本地缓存，然后立即用默认数据覆盖 D1 中的全部数据，确定继续吗？')) return;
+      clearTimeout(apiTimer);
+      apiTimer = null;
+      data = defaultData();
+      saveData({ skipApi: true });
+      renderAll();
+      const ok = await saveToApi(false);
+      if (ok) toast('已恢复默认并覆盖 D1');
+      closeModal();
     });
   }
 
   function openCardDialog(id) {
     const card = id ? data.cards.find(c => c.id === id) : null;
     const value = key => esc(card && card[key] != null ? card[key] : '');
+    const itemsText = card && Array.isArray(card.items) ? JSON.stringify(card.items, null, 2) : '[]';
     const options = [['link', '普通网址'], ['promo', '推广大卡片'], ['mini', '横向小卡片'], ['folder', '应用文件夹'], ['hot', '百度热搜'], ['anniversary', '纪念日'], ['calendar', '日历'], ['weather', '天气'], ['mindmap', '思维导图'], ['pdf', 'PDF 工具箱']]
       .map(([v, name]) => '<option value="' + v + '"' + (card && card.type === v ? ' selected' : '') + '>' + name + '</option>').join('');
     const categoryOptions = data.categories.map(c => '<option value="' + esc(c.id) + '"' + ((card ? card.category : ui.activeCategory) === c.id ? ' selected' : '') + '>' + esc(c.name) + '</option>').join('');
@@ -589,31 +870,89 @@
       '<div class="field"><label>所属分类</label><select name="category">' + categoryOptions + '</select></div>' +
       '<div class="field"><label>标题</label><input name="title" value="' + value('title') + '" placeholder="例如：GitHub"></div>' +
       '<div class="field"><label>描述 / 副标题</label><input name="subtitle" value="' + value('subtitle') + '"></div>' +
-      '<div class="field full"><label>网址</label><input name="url" value="' + value('url') + '" placeholder="https://..."></div>' +
+      '<div class="field full"><label>网址</label><input name="url" value="' + value('url') + '" placeholder="https://...">' +
+      '<span class="field-error" data-error="url" hidden></span></div>' +
       '<div class="field"><label>图标文字</label><input name="mark" value="' + value('mark') + '" placeholder="GH"></div>' +
-      '<div class="field"><label>图标颜色（#RRGGBB）</label><input name="color" value="' + value('color') + '" placeholder="#5b7cfa"></div>' +
+      '<div class="field"><label>图标颜色（#RGB 或 #RRGGBB）</label><input name="color" value="' + value('color') + '" placeholder="#5b7cfa">' +
+      '<span class="field-error" data-error="color" hidden></span></div>' +
       '<div class="field"><label>宽度（1 / 2 / 4 格）</label><select name="cols">' + [1, 2, 4].map(n => '<option value="' + n + '"' + ((card ? card.cols : 1) === n ? ' selected' : '') + '>' + n + '</option>').join('') + '</select></div>' +
       '<div class="field"><label>高度（1 / 2 格）</label><select name="rows">' + [1, 2].map(n => '<option value="' + n + '"' + ((card ? card.rows : 1) === n ? ' selected' : '') + '>' + n + '</option>').join('') + '</select></div>' +
+      '<div class="field full" data-folder-field><label>文件夹子项（JSON 数组）</label>' +
+      '<textarea name="items">' + esc(itemsText) + '</textarea>' +
+      '<span class="field-error" data-error="items" hidden></span>' +
+      '<p class="hint">格式：[{"name":"名称","url":"https://...","mark":"字","color":"#5b7cfa"}]；name 与 url 必填。</p></div>' +
       '</div><div class="actions"><button type="submit" class="btn btn-primary">保存卡片</button><button type="button" class="btn" data-close>取消</button></div></form>'
     );
 
     const form = document.getElementById('cardForm');
+    const folderField = form.querySelector('[data-folder-field]');
+    const toggleFolder = () => { if (folderField) folderField.hidden = form.elements.type.value !== 'folder'; };
+    form.elements.type.addEventListener('change', toggleFolder);
+    toggleFolder();
+
     form.addEventListener('submit', event => {
       event.preventDefault();
       const fd = new FormData(form);
+      const type = String(fd.get('type'));
+      const rawUrl = String(fd.get('url') || '').trim();
+      const url = rawUrl ? safeUrl(rawUrl) : '';
+      if (rawUrl && !url) {
+        setFieldError(form, 'url', '网址无效，请输入 https://example.com 或 example.com');
+        return;
+      }
+      setFieldError(form, 'url', '');
+      const rawColor = String(fd.get('color') || '').trim();
+      if (rawColor && !HEX_COLOR.test(rawColor)) {
+        setFieldError(form, 'color', '颜色需为 #RGB 或 #RRGGBB');
+        return;
+      }
+      setFieldError(form, 'color', '');
+
       const updates = {
-        type: String(fd.get('type')),
+        type,
         category: String(fd.get('category')),
         title: String(fd.get('title') || '').trim(),
         subtitle: String(fd.get('subtitle') || '').trim(),
-        url: String(fd.get('url') || '').trim(),
+        url: url || '',
         mark: String(fd.get('mark') || '').trim(),
-        color: safeColor(String(fd.get('color') || '')),
-        cols: Number(fd.get('cols')) || 1,
-        rows: Number(fd.get('rows')) || 1
+        color: safeColor(rawColor),
+        cols: gridNumber(fd.get('cols'), 1),
+        rows: gridNumber(fd.get('rows'), 1)
       };
-      if (card) Object.assign(card, updates);
-      else data.cards.push({ id: uid(), ...updates });
+      if (type === 'folder') {
+        const rawItems = String(fd.get('items') || '').trim() || '[]';
+        let parsed;
+        try { parsed = JSON.parse(rawItems); } catch (_) { parsed = null; }
+        if (!Array.isArray(parsed)) {
+          setFieldError(form, 'items', '子项必须是 JSON 数组');
+          return;
+        }
+        const items = [];
+        for (let i = 0; i < parsed.length; i += 1) {
+          const item = parsed[i];
+          const itemUrl = isPlainObject(item) ? safeUrl(item.url) : null;
+          if (!isPlainObject(item) || !String(item.name || '').trim() || !itemUrl) {
+            setFieldError(form, 'items', '第 ' + (i + 1) + ' 项缺少 name 或 url 无效');
+            return;
+          }
+          const name = String(item.name).trim();
+          items.push({
+            name,
+            url: itemUrl,
+            mark: String(item.mark || name.slice(0, 1)),
+            color: safeColor(item.color)
+          });
+        }
+        updates.title = updates.title || '文件夹';
+        updates.items = items;
+        setFieldError(form, 'items', '');
+      }
+      if (card) {
+        if (type !== 'folder') delete card.items;
+        Object.assign(card, updates);
+      } else {
+        data.cards.push({ id: uid(), ...updates });
+      }
       saveData();
       ui.activeCategory = updates.category;
       saveUI();
@@ -628,6 +967,15 @@
     const target = safeUrl(url);
     if (!target) return;
     window.open(target, '_blank', 'noopener,noreferrer');
+  }
+
+  function openFromCard(card, target) {
+    if (ui.editMode) return;
+    const hot = target && target.closest ? target.closest('[data-hot-url]') : null;
+    if (hot) { openCard(hot.dataset.hotUrl); return; }
+    const app = target && target.closest ? target.closest('[data-app-url]') : null;
+    if (app) { openCard(app.dataset.appUrl); return; }
+    openCard(card.url);
   }
 
   function initEvents() {
@@ -660,10 +1008,13 @@
     el.categoryNav.addEventListener('click', event => {
       const btn = event.target.closest('[data-category]');
       if (!btn) return;
-      ui.activeCategory = btn.dataset.category;
-      saveUI();
-      renderCategories();
-      renderBoard();
+      activateCategory(btn.dataset.category);
+    });
+    if (el.mobileCategory) {
+      el.mobileCategory.addEventListener('change', () => activateCategory(el.mobileCategory.value));
+    }
+    document.querySelectorAll('[data-nav="home"]').forEach(btn => {
+      btn.addEventListener('click', () => activateCategory('home'));
     });
 
     el.board.addEventListener('click', event => {
@@ -684,11 +1035,20 @@
         }
         return;
       }
-      const hot = event.target.closest('[data-hot-url]');
-      if (hot) { openCard(hot.dataset.hotUrl); return; }
-      const app = event.target.closest('[data-app-url]');
-      if (app) { openCard(app.dataset.appUrl); return; }
-      openCard(card.url);
+      // 编辑模式下点击卡片正文 / 热搜 / 子项均不跳转
+      if (ui.editMode) return;
+      openFromCard(card, event.target);
+    });
+
+    el.board.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      const cardEl = event.target.closest('.card');
+      if (!cardEl) return;
+      if (event.target !== cardEl && !event.target.matches('[data-hot-url], [data-app-url]')) return;
+      const card = data.cards.find(c => c.id === cardEl.dataset.id);
+      if (!card) return;
+      event.preventDefault();
+      openFromCard(card, event.target);
     });
 
     el.board.addEventListener('dragstart', event => {
@@ -740,22 +1100,49 @@
 
     el.importFile.addEventListener('change', () => {
       const file = el.importFile.files && el.importFile.files[0];
-      if (!file) return;
+      if (!file) { el.importFile.value = ''; return; }
+      const pushToApi = pendingImportPush;
       const reader = new FileReader();
-      reader.onload = () => {
+      reader.onload = async () => {
         try {
           const parsed = normalize(JSON.parse(String(reader.result)));
-          if (!window.confirm('导入会覆盖当前浏览器中的本地数据，确定继续吗？')) return;
+          if (pushToApi && !api.authed) { toast('请先登录 D1', true); return; }
+          const message = pushToApi
+            ? '导入会替换本地缓存，并立即覆盖 D1 中的全部数据，确定继续吗？'
+            : '导入只会替换本浏览器的本地缓存，不会覆盖 D1。确定继续吗？';
+          if (!window.confirm(message)) return;
+          clearTimeout(apiTimer);
+          apiTimer = null;
           data = parsed;
-          saveData();
+          saveData({ skipApi: true });
           renderAll();
-          toast('已导入数据');
+          if (pushToApi) {
+            const ok = await saveToApi(false);
+            if (ok) toast('已导入并覆盖 D1');
+          } else {
+            toast('已导入数据（仅本地，未同步 D1）');
+          }
         } catch (err) {
           toast('导入失败：JSON 格式不正确', true);
+        } finally {
+          el.importFile.value = '';
+          pendingImportPush = false;
         }
+      };
+      reader.onerror = () => {
+        toast('导入失败：无法读取文件', true);
         el.importFile.value = '';
+        pendingImportPush = false;
       };
       reader.readAsText(file);
+    });
+    // 用户取消系统文件选择器或确认框时都要清空 input，保证同一文件可再次选择
+    el.importFile.addEventListener('cancel', () => {
+      el.importFile.value = '';
+      pendingImportPush = false;
+    });
+    window.addEventListener('focus', () => {
+      if (!el.importFile.files || !el.importFile.files.length) el.importFile.value = '';
     });
 
     document.addEventListener('keydown', event => {
@@ -768,12 +1155,23 @@
   }
 
   function init() {
-    if (!localStorage.getItem(DATA_KEY)) saveData({ skipApi: true });
+    let hasLocalData = false;
+    try { hasLocalData = Boolean(localStorage.getItem(DATA_KEY)); } catch (_) { /* 存储被禁用时用默认数据 */ }
+    if (!hasLocalData) saveData({ skipApi: true, markDirty: false });
     renderAll();
     initEvents();
     updateClock();
     setInterval(updateClock, 30000);
-    if (api.baseUrl && (api.authed || api.token)) loadFromApi(false);
+    // 不信任本地登录态：有 API 地址就静默校验一次，只有拉取成功才置为已登录
+    if (api.baseUrl) {
+      loadFromApi(false).then(ok => {
+        if (ok) {
+          api.authed = true;
+          saveApi();
+          updateApiStatus();
+        }
+      });
+    }
   }
 
   init();
