@@ -556,7 +556,7 @@ body.style-dusk .wallpaper {
   .gear { left: 10px; bottom: 14px; }
   .search { top: 22px; width: calc(100vw - 100px); height: 46px; }
   .engine-menu { top: 72px; }
-  .board { width: calc(100vw - 64px); }
+  .board { width: calc(100vw - 64px); grid-template-columns: repeat(4, var(--cell)); }
   .board-scroll { padding-top: 82px; }
   .card { margin: 2px; border-radius: 9px; }
   .card--anniversary .anniversary-inner { padding: 14px; }
