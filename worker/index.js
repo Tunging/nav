@@ -109,8 +109,15 @@ function sessionCookie(token, request, maxAge) {
   return 'nav_session=' + encodeURIComponent(token) + '; Path=/; HttpOnly; ' + sameSite + '; Max-Age=' + maxAge;
 }
 
+function getBearer(request) {
+  const header = request.headers.get('Authorization') || '';
+  return header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+}
+
 async function requireAuth(request, env) {
-  return verifySession(getCookie(request, 'nav_session'), env.SESSION_SECRET);
+  const cookieToken = getCookie(request, 'nav_session');
+  const bearerToken = getBearer(request);
+  return (await verifySession(cookieToken, env.SESSION_SECRET)) || (await verifySession(bearerToken, env.SESSION_SECRET));
 }
 
 function rowToCard(row) {
@@ -223,7 +230,7 @@ async function handleApi(request, env) {
     if (!valid) return json({ error: '密码错误' }, 401, request, env);
     const exp = Date.now() + SESSION_MAX_AGE * 1000;
     const token = await signSession(exp, env.SESSION_SECRET);
-    return json({ ok: true, expiresAt: exp }, 200, request, env, {
+    return json({ ok: true, expiresAt: exp, token }, 200, request, env, {
       'Set-Cookie': sessionCookie(token, request, SESSION_MAX_AGE)
     });
   }

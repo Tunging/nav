@@ -184,7 +184,7 @@
   }
 
   function loadApi() {
-    const base = { baseUrl: 'https://nav-api.nav-dvw.workers.dev', authed: false, lastError: '' };
+    const base = { baseUrl: 'https://nav-api.nav-dvw.workers.dev', authed: false, token: '', lastError: '' };
     try {
       const saved = JSON.parse(localStorage.getItem(API_STORAGE_KEY) || '{}');
       return { ...base, ...saved, baseUrl: saved.baseUrl || base.baseUrl };
@@ -209,14 +209,17 @@
   async function apiFetch(path, options) {
     if (!api.baseUrl) throw new Error('未配置 Cloudflare API 地址');
     const opts = options || {};
+    const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+    if (api.token) headers.Authorization = 'Bearer ' + api.token;
     const response = await fetch(api.baseUrl.replace(/\/$/, '') + path, {
       method: opts.method || 'GET',
-      headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+      headers,
       credentials: 'include',
       body: opts.body === undefined ? undefined : JSON.stringify(opts.body)
     });
     if (response.status === 401) {
       api.authed = false;
+      api.token = '';
       saveApi();
     }
     if (!response.ok) {
@@ -519,7 +522,8 @@
         try {
           if (btn.dataset.api === 'login') {
             if (!password) throw new Error('请输入管理员密码');
-            await apiFetch('/api/login', { method: 'POST', body: { password } });
+            const result = await apiFetch('/api/login', { method: 'POST', body: { password } });
+            api.token = result.token || '';
             api.authed = true;
             saveApi();
             await loadFromApi(false);
@@ -528,6 +532,7 @@
           } else if (btn.dataset.api === 'logout') {
             await apiFetch('/api/logout', { method: 'POST' });
             api.authed = false;
+            api.token = '';
             saveApi();
             updateApiStatus();
             toast('已退出 D1');
@@ -762,7 +767,7 @@
     initEvents();
     updateClock();
     setInterval(updateClock, 30000);
-    if (api.baseUrl) loadFromApi(false);
+    if (api.baseUrl && (api.authed || api.token)) loadFromApi(false);
   }
 
   init();
