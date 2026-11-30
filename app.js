@@ -243,10 +243,12 @@
       updateApiStatus();
       if (showToast) toast('已从 D1 加载数据');
     } catch (err) {
-      api.lastError = err.message;
+      if (showToast) {
+        api.lastError = err.message;
+        toast(err.message, true);
+      }
       saveApi();
       updateApiStatus();
-      if (showToast) toast(err.message, true);
     }
   }
 
