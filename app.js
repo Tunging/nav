@@ -2,9 +2,8 @@
   'use strict';
 
   const DATA_KEY = 'wetab-nav:data:v1';
-  const SYNC_KEY = 'wetab-nav:sync:v1';
   const UI_KEY = 'wetab-nav:ui:v1';
-  const API = 'https://api.github.com';
+  const API_STORAGE_KEY = 'wetab-nav:api:v1';
 
   const ENGINES = [
     { id: 'baidu', name: '百度', mark: '百', color: '#ff4d4f', url: 'https://www.baidu.com/s?wd={q}' },
@@ -30,9 +29,9 @@
   };
 
   let data = loadData();
-  let sync = loadSync();
   let ui = loadUI();
-  let syncTimer = null;
+  let api = loadApi();
+  let apiTimer = null;
   let toastTimer = null;
   let dragId = null;
 
@@ -176,15 +175,6 @@
     }
   }
 
-  function loadSync() {
-    const base = { owner: 'Tunging', repo: 'nav-data', branch: 'main', path: 'data/bookmarks.json', token: '', autoSync: false, lastSync: '', lastError: '' };
-    try {
-      return { ...base, ...JSON.parse(localStorage.getItem(SYNC_KEY) || '{}') };
-    } catch (_) {
-      return base;
-    }
-  }
-
   function loadUI() {
     try {
       return { editMode: false, activeCategory: 'home', ...JSON.parse(localStorage.getItem(UI_KEY) || '{}') };
@@ -193,25 +183,87 @@
     }
   }
 
-  function saveData(options) {
-    localStorage.setItem(DATA_KEY, JSON.stringify(data));
-    if (options && options.skipSync) return;
-    if (sync.autoSync && sync.token && sync.owner && sync.repo) scheduleAutoSync();
+  function loadApi() {
+    const base = { baseUrl: '', authed: false, lastError: '' };
+    try {
+      return { ...base, ...JSON.parse(localStorage.getItem(API_STORAGE_KEY) || '{}') };
+    } catch (_) {
+      return base;
+    }
   }
 
-  function saveSync() {
-    localStorage.setItem(SYNC_KEY, JSON.stringify(sync));
+  function saveApi() {
+    localStorage.setItem(API_STORAGE_KEY, JSON.stringify(api));
+  }
+
+  function saveData(options) {
+    localStorage.setItem(DATA_KEY, JSON.stringify(data));
+    if (!(options && options.skipApi) && api.baseUrl && api.authed) scheduleApiSave();
   }
 
   function saveUI() {
     localStorage.setItem(UI_KEY, JSON.stringify(ui));
   }
 
-  function scheduleAutoSync() {
-    clearTimeout(syncTimer);
-    syncTimer = setTimeout(() => {
-      pushToGitHub(true).catch(() => {});
-    }, 2500);
+  async function apiFetch(path, options) {
+    if (!api.baseUrl) throw new Error('未配置 Cloudflare API 地址');
+    const opts = options || {};
+    const response = await fetch(api.baseUrl.replace(/\/$/, '') + path, {
+      method: opts.method || 'GET',
+      headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+      credentials: 'include',
+      body: opts.body === undefined ? undefined : JSON.stringify(opts.body)
+    });
+    if (response.status === 401) {
+      api.authed = false;
+      saveApi();
+    }
+    if (!response.ok) {
+      let message = '';
+      try { message = (await response.json()).error || ''; } catch (_) { /* ignore */ }
+      throw new Error('D1 API ' + response.status + (message ? '：' + message : ''));
+    }
+    return response.json();
+  }
+
+  async function loadFromApi(showToast) {
+    if (!api.baseUrl) return;
+    try {
+      const state = await apiFetch('/api/state');
+      data = normalize(state);
+      localStorage.setItem(DATA_KEY, JSON.stringify(data));
+      api.authed = true;
+      api.lastError = '';
+      saveApi();
+      renderAll();
+      if (showToast) toast('已从 D1 加载数据');
+    } catch (err) {
+      api.lastError = err.message;
+      saveApi();
+      updateApiStatus();
+      if (showToast) toast(err.message, true);
+    }
+  }
+
+  async function saveToApi(auto) {
+    if (!api.baseUrl || !api.authed) return;
+    try {
+      await apiFetch('/api/state', { method: 'PUT', body: data });
+      api.lastError = '';
+      saveApi();
+      updateApiStatus();
+      if (auto) toast('已自动保存到 D1');
+    } catch (err) {
+      api.lastError = err.message;
+      saveApi();
+      updateApiStatus();
+      toast(err.message, true);
+    }
+  }
+
+  function scheduleApiSave() {
+    clearTimeout(apiTimer);
+    apiTimer = setTimeout(() => { saveToApi(true); }, 800);
   }
 
   function toast(message, error) {
@@ -343,7 +395,6 @@
     renderEngine();
     renderCategories();
     renderBoard();
-    updateSyncStatus();
   }
 
   function updateClock() {
@@ -357,93 +408,12 @@
     });
   }
 
-  function updateSyncStatus(text, kind) {
-    const node = document.getElementById('syncStatus');
+  function updateApiStatus() {
+    const node = document.getElementById('apiStatus');
     if (!node) return;
-    if (text) {
-      node.textContent = text;
-      node.className = 'status' + (kind ? ' ' + kind : '');
-      return;
-    }
-    const when = sync.lastSync ? new Date(sync.lastSync).toLocaleString('zh-CN') : '从未同步';
-    node.textContent = '仓库：' + (sync.owner || '?') + '/' + (sync.repo || '?') + ' · 分支：' + (sync.branch || '?') +
-      ' · 路径：' + (sync.path || '?') + '\n上次同步：' + when + (sync.lastError ? ' · 最近错误：' + sync.lastError : '');
-    node.className = 'status' + (sync.lastError ? ' error' : '');
-  }
-
-  function b64encode(str) {
-    const bytes = new TextEncoder().encode(str);
-    let binary = '';
-    bytes.forEach(b => { binary += String.fromCharCode(b); });
-    return btoa(binary);
-  }
-
-  function b64decode(str) {
-    const binary = atob(String(str).replace(/\s/g, ''));
-    const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
-    return new TextDecoder().decode(bytes);
-  }
-
-  function encodePath(path) {
-    return String(path || '').split('/').filter(Boolean).map(encodeURIComponent).join('/');
-  }
-
-  async function ghFetch(path, options) {
-    if (!sync.token) throw new Error('请先在设置中填写 GitHub Token');
-    const opts = options || {};
-    const response = await fetch(API + path, {
-      method: opts.method || 'GET',
-      headers: {
-        Authorization: 'Bearer ' + sync.token,
-        Accept: 'application/vnd.github+json',
-        'X-GitHub-Api-Version': '2022-11-28',
-        'Content-Type': 'application/json'
-      },
-      body: opts.body
-    });
-    if (!response.ok) {
-      let message = '';
-      try { message = (await response.json()).message || ''; } catch (_) { /* ignore */ }
-      throw new Error('GitHub API ' + response.status + (message ? '：' + message : ''));
-    }
-    return response.json();
-  }
-
-  async function pushToGitHub(auto) {
-    if (!sync.owner || !sync.repo || !sync.path) throw new Error('请先完善仓库、分支和文件路径');
-    const path = '/repos/' + encodeURIComponent(sync.owner) + '/' + encodeURIComponent(sync.repo) + '/contents/' + encodePath(sync.path);
-    let sha;
-    try {
-      const existing = await ghFetch(path + '?ref=' + encodeURIComponent(sync.branch || 'main'));
-      sha = existing.sha;
-    } catch (err) {
-      if (!/404/.test(err.message)) throw err;
-    }
-    const body = {
-      message: 'chore: sync nav data ' + new Date().toISOString(),
-      content: b64encode(JSON.stringify(data, null, 2)),
-      branch: sync.branch || 'main'
-    };
-    if (sha) body.sha = sha;
-    await ghFetch(path, { method: 'PUT', body: JSON.stringify(body) });
-    sync.lastSync = new Date().toISOString();
-    sync.lastError = '';
-    saveSync();
-    updateSyncStatus();
-    toast(auto ? '已自动同步到 GitHub' : '已同步到 GitHub');
-  }
-
-  async function pullFromGitHub() {
-    if (!sync.owner || !sync.repo || !sync.path) throw new Error('请先完善仓库、分支和文件路径');
-    const path = '/repos/' + encodeURIComponent(sync.owner) + '/' + encodeURIComponent(sync.repo) + '/contents/' + encodePath(sync.path) +
-      '?ref=' + encodeURIComponent(sync.branch || 'main');
-    const file = await ghFetch(path);
-    const parsed = normalize(JSON.parse(b64decode(file.content)));
-    if (!window.confirm('从 GitHub 拉取会覆盖当前浏览器中的本地数据，确定继续吗？')) return;
-    data = parsed;
-    saveData({ skipSync: true });
-    renderAll();
-    toast('已从 GitHub 拉取数据');
+    node.textContent = 'API：' + (api.baseUrl || '未配置') + ' · 状态：' + (api.authed ? '已登录' : '未登录') +
+      (api.lastError ? '\n最近错误：' + api.lastError : '');
+    node.className = 'status' + (api.lastError ? ' error' : (api.authed ? ' ok' : ''));
   }
 
   function exportData() {
@@ -466,7 +436,7 @@
     const hotText = data.hotSearch.map(h => h.title + (h.url ? '|' + h.url : '')).join('\n');
 
     showModal(
-      '<div class="modal-head"><div><h2>设置与 GitHub 同步</h2><p class="sub">所有导航数据默认保存在当前浏览器本地，可按需同步到你的 GitHub 仓库。</p></div>' +
+      '<div class="modal-head"><div><h2>设置与数据同步</h2><p class="sub">主数据存放在 Cloudflare D1，本地浏览器仅保留缓存。</p></div>' +
       '<button class="close-x" type="button" data-close aria-label="关闭">×</button></div>' +
       '<form id="settingsForm">' +
       '<div class="section"><h3>常规</h3><div class="grid2">' +
@@ -482,28 +452,32 @@
       '<div class="field"><label>天气（温度 / 状况 / 范围，用空格分隔）</label><input name="weather" value="' + esc(data.weather.temp + ' ' + data.weather.condition + ' ' + data.weather.range) + '"></div>' +
       '<div class="field full"><label>百度热搜（每行一条，可用 标题|网址 指定链接）</label><textarea name="hot">' + esc(hotText) + '</textarea></div>' +
       '</div></div>' +
-      '<div class="section"><h3>GitHub 同步</h3><div class="grid2">' +
-      '<div class="field"><label>仓库所有者</label><input name="owner" value="' + esc(sync.owner) + '" placeholder="Tunging"></div>' +
-      '<div class="field"><label>仓库名</label><input name="repo" value="' + esc(sync.repo) + '" placeholder="nav-data"></div>' +
-      '<div class="field"><label>分支</label><input name="branch" value="' + esc(sync.branch) + '" placeholder="main"></div>' +
-      '<div class="field"><label>数据文件路径</label><input name="path" value="' + esc(sync.path) + '" placeholder="data/bookmarks.json"></div>' +
-      '<div class="field full"><label>Personal Access Token</label><input name="token" type="password" value="' + esc(sync.token) + '" placeholder="ghp_... / github_pat_..." autocomplete="off"></div>' +
+      '<div class="section"><h3>Cloudflare D1</h3><div class="grid2">' +
+      '<div class="field full"><label>Worker API 地址</label><input name="apiBase" value="' + esc(api.baseUrl) + '" placeholder="https://nav-api-xxx.workers.dev"></div>' +
+      '<div class="field full"><label>管理员密码（仅登录时使用，不保存）</label><input name="adminPassword" type="password" placeholder="输入后点击登录 D1" autocomplete="off"></div>' +
       '</div>' +
-      '<p class="hint">推荐使用 Fine-grained token，仅授权目标仓库的 <b>Contents: Read and write</b>。<a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">前往 GitHub 创建 Token</a>。Token 只保存在本浏览器 localStorage，并仅发送给 api.github.com。</p>' +
-      '<label class="field-check" style="margin-top:10px"><input type="checkbox" name="autoSync"' + (sync.autoSync ? ' checked' : '') + '> 本地数据变化时自动同步（防抖 2.5 秒）</label>' +
-      '<div id="syncStatus" class="status"></div>' +
+      '<div id="apiStatus" class="status"></div>' +
       '<div class="actions">' +
-      '<button type="button" class="btn btn-primary" data-sync="push">保存到 GitHub</button>' +
-      '<button type="button" class="btn" data-sync="pull">从 GitHub 拉取</button>' +
+      '<button type="button" class="btn btn-primary" data-api="login">登录 D1</button>' +
+      '<button type="button" class="btn" data-api="pull">从 D1 拉取</button>' +
+      '<button type="button" class="btn" data-api="push">保存到 D1</button>' +
+      '<button type="button" class="btn" data-api="logout">退出登录</button>' +
+      '</div>' +
+      '<p class="hint">登录使用 HttpOnly Cookie，密码不会写入浏览器。登录后本地改动会自动保存到 D1。</p>' +
+      '</div>' +
+      '<div class="section"><h3>数据备份</h3>' +
+      '<div class="actions">' +
       '<button type="button" class="btn" data-action="export">导出 JSON</button>' +
       '<button type="button" class="btn" data-action="import">导入 JSON</button>' +
       '<button type="button" class="btn btn-danger" data-action="reset">恢复默认</button>' +
-      '</div></div>' +
+      '</div>' +
+      '<p class="hint">导出/导入用于手动备份或迁移；日常数据以 D1 为准。</p>' +
+      '</div>' +
       '<div class="actions"><button type="submit" class="btn btn-primary">保存设置</button><button type="button" class="btn" data-close>取消</button></div>' +
       '</form>'
     );
 
-    updateSyncStatus();
+    updateApiStatus();
 
     const form = document.getElementById('settingsForm');
     form.addEventListener('submit', event => {
@@ -526,41 +500,49 @@
         const parts = line.split('|');
         return { title: parts[0].trim(), url: (parts[1] || '').trim() || 'https://www.baidu.com/s?wd=' + encodeURIComponent(parts[0].trim()) };
       });
-      sync.owner = String(fd.get('owner') || '').trim();
-      sync.repo = String(fd.get('repo') || '').trim();
-      sync.branch = String(fd.get('branch') || 'main').trim();
-      sync.path = String(fd.get('path') || '').trim();
-      sync.token = String(fd.get('token') || '').trim();
-      sync.autoSync = fd.has('autoSync');
+      api.baseUrl = String(fd.get('apiBase') || '').trim();
+      saveApi();
       saveData();
-      saveSync();
       renderAll();
       closeModal();
       toast('设置已保存');
     });
 
-    form.querySelectorAll('[data-sync]').forEach(btn => {
+    form.querySelectorAll('[data-api]').forEach(btn => {
       btn.addEventListener('click', async () => {
         const fd = new FormData(form);
-        sync.owner = String(fd.get('owner') || '').trim();
-        sync.repo = String(fd.get('repo') || '').trim();
-        sync.branch = String(fd.get('branch') || 'main').trim();
-        sync.path = String(fd.get('path') || '').trim();
-        sync.token = String(fd.get('token') || '').trim();
-        saveSync();
+        api.baseUrl = String(fd.get('apiBase') || '').trim();
+        const password = String(fd.get('adminPassword') || '');
+        saveApi();
         btn.disabled = true;
         try {
-          if (btn.dataset.sync === 'push') {
-            await pushToGitHub(false);
-            updateSyncStatus('同步成功：' + new Date().toLocaleString('zh-CN'), 'ok');
-          } else {
-            await pullFromGitHub();
-            updateSyncStatus('拉取成功：' + new Date().toLocaleString('zh-CN'), 'ok');
+          if (btn.dataset.api === 'login') {
+            if (!password) throw new Error('请输入管理员密码');
+            await apiFetch('/api/login', { method: 'POST', body: { password } });
+            api.authed = true;
+            saveApi();
+            await loadFromApi(false);
+            updateApiStatus();
+            toast('已登录 D1');
+          } else if (btn.dataset.api === 'logout') {
+            await apiFetch('/api/logout', { method: 'POST' });
+            api.authed = false;
+            saveApi();
+            updateApiStatus();
+            toast('已退出 D1');
+          } else if (btn.dataset.api === 'pull') {
+            await loadFromApi(true);
+            updateApiStatus();
+          } else if (btn.dataset.api === 'push') {
+            if (!api.authed) throw new Error('请先登录 D1');
+            await saveToApi(false);
+            updateApiStatus();
+            toast('已保存到 D1');
           }
         } catch (err) {
-          sync.lastError = err.message;
-          saveSync();
-          updateSyncStatus(err.message, 'error');
+          api.lastError = err.message;
+          saveApi();
+          updateApiStatus();
           toast(err.message, true);
         } finally {
           btn.disabled = false;
@@ -588,7 +570,7 @@
     const categoryOptions = data.categories.map(c => '<option value="' + esc(c.id) + '"' + ((card ? card.category : ui.activeCategory) === c.id ? ' selected' : '') + '>' + esc(c.name) + '</option>').join('');
 
     showModal(
-      '<div class="modal-head"><div><h2>' + (card ? '编辑卡片' : '添加卡片') + '</h2><p class="sub">数据仅保存在本地，可在设置中同步到 GitHub。</p></div>' +
+      '<div class="modal-head"><div><h2>' + (card ? '编辑卡片' : '添加卡片') + '</h2><p class="sub">数据保存在 Cloudflare D1，本地仅保留缓存。</p></div>' +
       '<button class="close-x" type="button" data-close aria-label="关闭">×</button></div>' +
       '<form id="cardForm"><div class="grid2">' +
       '<div class="field"><label>类型</label><select name="type">' + options + '</select></div>' +
@@ -753,7 +735,7 @@
           const parsed = normalize(JSON.parse(String(reader.result)));
           if (!window.confirm('导入会覆盖当前浏览器中的本地数据，确定继续吗？')) return;
           data = parsed;
-          saveData({ skipSync: true });
+          saveData();
           renderAll();
           toast('已导入数据');
         } catch (err) {
@@ -774,11 +756,12 @@
   }
 
   function init() {
-    if (!localStorage.getItem(DATA_KEY)) saveData({ skipSync: true });
+    if (!localStorage.getItem(DATA_KEY)) saveData({ skipApi: true });
     renderAll();
     initEvents();
     updateClock();
     setInterval(updateClock, 30000);
+    if (api.baseUrl) loadFromApi(false);
   }
 
   init();
