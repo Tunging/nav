@@ -326,6 +326,24 @@ function useFakeClock(t, start = 1_700_000_000_000) {
   };
 }
 
+// 让匹配指定 SQL 的某个 D1 方法抛错，模拟数据库故障
+function failD1(db, method, sqlFragment) {
+  const originalPrepare = db.prepare.bind(db);
+  db.prepare = (sql) => {
+    const statement = originalPrepare(sql);
+    if (String(sql).includes(sqlFragment)) {
+      statement[method] = async () => { throw new Error(`模拟 D1 ${method} 故障`); };
+    }
+    return statement;
+  };
+}
+
+function silenceErrorLogs(t) {
+  const originalError = console.error;
+  console.error = () => {};
+  t.after(() => { console.error = originalError; });
+}
+
 // ===== 契约测试 =====
 
 test('health 接口返回 ok/time 且所有响应带 no-store', async () => {
@@ -566,6 +584,69 @@ test('登录时批量清理过期/畸形会话，但保留未过期会话', asyn
   assert.equal(env.DB.meta(sessionKey(malformed)), null);
   assert.ok(env.DB.meta(sessionKey(valid)), '未过期会话不能被误删');
   assert.ok(env.DB.meta(sessionKey(data.token)), '新会话应保留');
+});
+
+test('D1 first() 抛错时 /api/state 返回 503 而非 401，且不清空有效会话', async (t) => {
+  silenceErrorLogs(t);
+  const env = makeEnv();
+  const { data } = await login(env);
+  const token = data.token;
+  assert.ok(env.DB.meta(sessionKey(token)), '前置条件：会话已写入');
+
+  failD1(env.DB, 'first', 'SELECT value FROM meta WHERE key=?');
+  const result = await api(env, '/api/state', { token });
+  assert.equal(result.status, 503);
+  assert.match(result.data.error, /数据库暂时不可用/);
+  assert.equal(result.response.headers.get('Content-Type'), 'application/json; charset=utf-8');
+  assertNoStore(result.response);
+  assert.ok(env.DB.meta(sessionKey(token)), '数据库故障不应删除有效会话');
+});
+
+test('D1 正常但会话不存在、已过期或畸形时仍返回 401', async () => {
+  const env = makeEnv();
+  const missing = await api(env, '/api/state', { token: 'unknown-token' });
+  assert.equal(missing.status, 401, '无匹配行必须按未登录处理');
+  assert.match(missing.data.error, /未登录或登录已过期/);
+
+  const expired = 'expired-token';
+  env.DB.seed('meta', {
+    key: sessionKey(expired),
+    value: JSON.stringify({ exp: Date.now() - 1000 })
+  });
+  const expiredResult = await api(env, '/api/state', { token: expired });
+  assert.equal(expiredResult.status, 401, '已过期会话必须按未登录处理');
+  assert.equal(env.DB.meta(sessionKey(expired)), null);
+
+  const malformed = 'malformed-token';
+  env.DB.seed('meta', { key: sessionKey(malformed), value: 'not-json' });
+  const malformedResult = await api(env, '/api/state', { token: malformed });
+  assert.equal(malformedResult.status, 401, '畸形记录必须按未登录处理');
+  assert.equal(env.DB.meta(sessionKey(malformed)), null);
+});
+
+test('过期会话清理 run() 抛错时返回 503，而不是 401', async (t) => {
+  silenceErrorLogs(t);
+  const env = makeEnv();
+  const token = 'expired-token';
+  env.DB.seed('meta', {
+    key: sessionKey(token),
+    value: JSON.stringify({ exp: Date.now() - 1000 })
+  });
+  failD1(env.DB, 'run', 'DELETE FROM meta WHERE key=?');
+
+  const result = await api(env, '/api/state', { token });
+  assert.equal(result.status, 503);
+  assert.match(result.data.error, /数据库暂时不可用/);
+});
+
+test('登录时扫描过期会话 all() 抛错时返回 503，不降级为 500', async (t) => {
+  silenceErrorLogs(t);
+  const env = makeEnv();
+  failD1(env.DB, 'all', 'SELECT key, value FROM meta WHERE key LIKE ?');
+
+  const result = await login(env);
+  assert.equal(result.status, 503);
+  assert.match(result.data.error, /数据库暂时不可用/);
 });
 
 test('卡片新增/更新/删除都会刷新 meta.updated_at', async (t) => {

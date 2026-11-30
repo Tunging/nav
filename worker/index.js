@@ -171,39 +171,40 @@ async function createSession(env) {
   return { token, exp };
 }
 
+// 会话相关的 D1 调用异常必须向上抛 503：降级为 false 会让前端误清除登录态，
+// 监控也看不到数据库故障。真实原因写日志，客户端只看到固定文案。
+async function sessionDbCall(operation) {
+  try {
+    return await operation();
+  } catch (error) {
+    console.error('会话数据库操作失败', error);
+    throw new HttpError(503, '数据库暂时不可用');
+  }
+}
+
 // 校验会话：按哈希查库，命中且未过期才通过；发现过期立即删除该行
 async function verifySession(token, env) {
   if (!token || !env.DB) return false;
   const key = SESSION_PREFIX + await sha256Hex(token);
-  let row;
-  try {
-    row = await env.DB.prepare('SELECT value FROM meta WHERE key=?').bind(key).first();
-  } catch (_) {
-    return false;
-  }
+  const row = await sessionDbCall(() =>
+    env.DB.prepare('SELECT value FROM meta WHERE key=?').bind(key).first());
   if (!row) return false;
+  let valid = false;
   try {
     const { exp } = JSON.parse(row.value);
-    if (Number.isFinite(exp) && Date.now() <= exp) return true;
+    valid = Number.isFinite(exp) && Date.now() <= exp;
   } catch (_) { /* 畸形记录按过期处理 */ }
-  try {
-    await env.DB.prepare('DELETE FROM meta WHERE key=?').bind(key).run();
-  } catch (error) {
-    console.error('清理过期会话失败', error);
-  }
+  if (valid) return true;
+  // 过期或畸形记录的清理失败同样属于数据库不可用，不能静默当作未登录
+  await sessionDbCall(() => env.DB.prepare('DELETE FROM meta WHERE key=?').bind(key).run());
   return false;
 }
 
 // 一次扫描并清理所有过期会话行，逐行检查避免误删正常会话
 async function pruneExpiredSessions(env) {
   if (!env.DB) return;
-  let rows;
-  try {
-    rows = await env.DB.prepare('SELECT key, value FROM meta WHERE key LIKE ?').bind(SESSION_PREFIX + '%').all();
-  } catch (error) {
-    console.error('扫描会话失败', error);
-    return;
-  }
+  const rows = await sessionDbCall(() =>
+    env.DB.prepare('SELECT key, value FROM meta WHERE key LIKE ?').bind(SESSION_PREFIX + '%').all());
   const now = Date.now();
   const expired = [];
   for (const row of rows.results || []) {
@@ -215,11 +216,7 @@ async function pruneExpiredSessions(env) {
     }
   }
   for (const key of expired) {
-    try {
-      await env.DB.prepare('DELETE FROM meta WHERE key=?').bind(key).run();
-    } catch (error) {
-      console.error('清理过期会话失败', error);
-    }
+    await sessionDbCall(() => env.DB.prepare('DELETE FROM meta WHERE key=?').bind(key).run());
   }
 }
 
