@@ -240,6 +240,7 @@
       api.lastError = '';
       saveApi();
       renderAll();
+      updateApiStatus();
       if (showToast) toast('已从 D1 加载数据');
     } catch (err) {
       api.lastError = err.message;
@@ -527,6 +528,8 @@
             api.authed = true;
             saveApi();
             await loadFromApi(false);
+            api.lastError = '';
+            saveApi();
             updateApiStatus();
             toast('已登录 D1');
           } else if (btn.dataset.api === 'logout') {
