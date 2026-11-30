@@ -6,6 +6,8 @@
   const API_STORAGE_KEY = 'wetab-nav:api:v1';
   const TOKEN_STORAGE_KEY = 'wetab-nav:session-token:v1';
   const DIRTY_KEY = 'wetab-nav:dirty:v1';
+  const DEFAULT_API_BASE = 'https://api.dvwwork.xyz';
+  const LEGACY_API_BASE = 'https://nav-api.nav-dvw.workers.dev';
 
   const ENGINES = [
     { id: 'baidu', name: '百度', mark: '百', color: '#ff4d4f', url: 'https://www.baidu.com/s?wd={q}' },
@@ -286,14 +288,20 @@
     }
   }
 
+  // 旧版 workers.dev 地址在部分网络下 DNS 异常，升级到自定义 API 域名
+  function normalizeApiBase(value) {
+    const base = String(value || '').trim().replace(/\/+$/, '');
+    return !base || base === LEGACY_API_BASE ? DEFAULT_API_BASE : base;
+  }
+
   function loadApi() {
-    const base = { baseUrl: 'https://nav-api.nav-dvw.workers.dev', authed: false, token: '', lastError: '' };
+    const base = { baseUrl: DEFAULT_API_BASE, authed: false, token: '', lastError: '' };
     try {
       const saved = JSON.parse(storageGet(API_STORAGE_KEY) || '{}');
       // 只恢复 API 地址；登录态一律由服务端校验，token 只放会话级存储
       return {
         ...base,
-        baseUrl: saved.baseUrl || base.baseUrl,
+        baseUrl: normalizeApiBase(saved.baseUrl),
         token: sessionStorage.getItem(TOKEN_STORAGE_KEY) || ''
       };
     } catch (_) {
@@ -671,7 +679,7 @@
       '<span class="field-error" data-error="hot" hidden></span></div>' +
       '</div></div>' +
       '<div class="section"><h3>Cloudflare D1</h3><div class="grid2">' +
-      '<div class="field full"><label>Worker API 地址</label><input name="apiBase" value="' + esc(api.baseUrl) + '" placeholder="https://nav-api-xxx.workers.dev">' +
+      '<div class="field full"><label>Worker API 地址</label><input name="apiBase" value="' + esc(api.baseUrl) + '" placeholder="' + DEFAULT_API_BASE + '">' +
       '<span class="field-error" data-error="apiBase" hidden></span></div>' +
       '<div class="field full"><label>管理员密码（仅登录时使用，不保存）</label><input name="adminPassword" type="password" placeholder="输入后点击登录 D1" autocomplete="off"></div>' +
       '</div>' +

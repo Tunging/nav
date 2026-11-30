@@ -26,9 +26,8 @@ ALLOWED_ORIGINS = "http://localhost:8766,http://127.0.0.1:8766"
 [env.production]
 name = "nav-api"
 
-# 如需改用自定义 API 域名，创建后取消注释并替换 zone_id：
-# zone_id = "249de7a4fdd2bc2e1593c45bcc5c11c3"
-# route = { pattern = "api.dvwwork.xyz/*", zone_id = "249de7a4fdd2bc2e1593c45bcc5c11c3" }
+# 使用自有域名，避开部分网络对 workers.dev 的 DNS 污染
+route = { pattern = "api.dvwwork.xyz/*", zone_id = "249de7a4fdd2bc2e1593c45bcc5c11c3" }
 
 [[env.production.d1_databases]]
 binding = "DB"

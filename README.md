@@ -168,7 +168,7 @@ npx wrangler d1 migrations apply nav-db --remote --env production
 npm run deploy
 ```
 
-4. 静态站：提交并推送到 GitHub Pages 所用分支，保留 `CNAME` 与 `.nojekyll`。确认线上设置页里的 API 地址为线上 Worker（默认 `https://nav-api.nav-dvw.workers.dev`，或你配置的自定义 API 域名）。
+4. 静态站：提交并推送到 GitHub Pages 所用分支，保留 `CNAME` 与 `.nojekyll`。确认线上设置页里的 API 地址为自定义域名 `https://api.dvwwork.xyz`（浏览器会自动迁移旧的 `workers.dev` 地址）；`workers.dev` 域名在部分网络下 DNS 异常，不再作为默认地址。
 
 ## 安全提示
 
