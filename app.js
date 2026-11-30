@@ -418,9 +418,10 @@
   function updateApiStatus() {
     const node = document.getElementById('apiStatus');
     if (!node) return;
+    const error = api.lastError && !/Failed to fetch/i.test(api.lastError) ? api.lastError : '';
     node.textContent = 'API：' + (api.baseUrl || '未配置') + ' · 状态：' + (api.authed ? '已登录' : '未登录') +
-      (api.lastError ? '\n最近错误：' + api.lastError : '');
-    node.className = 'status' + (api.lastError ? ' error' : (api.authed ? ' ok' : ''));
+      (error ? '\n最近错误：' + error : '');
+    node.className = 'status' + (error ? ' error' : (api.authed ? ' ok' : ''));
   }
 
   function exportData() {
