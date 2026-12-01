@@ -8,7 +8,8 @@ if (!password) {
   process.exit(1);
 }
 
-const iterations = 150000;
+// Cloudflare Workers 运行时的 PBKDF2 迭代上限为 100000，超过会导致校验失败
+const iterations = 100000;
 const salt = crypto.randomBytes(16);
 const hash = crypto.pbkdf2Sync(password, salt, iterations, 32, 'sha256');
 console.log(`pbkdf2$${iterations}$${salt.toString('hex')}$${hash.toString('hex')}`);

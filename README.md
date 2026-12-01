@@ -58,7 +58,7 @@ ADMIN_PASSWORD="$ADMIN_PASSWORD" node scripts/hash-password.mjs
 unset ADMIN_PASSWORD
 ```
 
-也可以直接运行 `node scripts/hash-password.mjs "你的管理员密码"`，但明文会留在 shell 历史里，推荐使用上面的交互式写法。把输出的整串（`pbkdf2$150000$<盐>$<哈希>`）复制到下一步的 `.dev.vars`。当前 Worker 使用 PBKDF2-HMAC-SHA256（15 万次迭代、16 字节随机盐、32 字节摘要）；旧格式 `salt:hash` 仍可登录，但新建环境请使用 PBKDF2。
+也可以直接运行 `node scripts/hash-password.mjs "你的管理员密码"`，但明文会留在 shell 历史里，推荐使用上面的交互式写法。把输出的整串（`pbkdf2$150000$<盐>$<哈希>`）复制到下一步的 `.dev.vars`。当前 Worker 使用 PBKDF2-HMAC-SHA256（10 万次迭代、16 字节随机盐、32 字节摘要）；Cloudflare Workers 运行时的 PBKDF2 迭代上限是 10 万，超过会导致密码校验失败。旧格式 `salt:hash` 仍可登录，但新建环境请使用 PBKDF2。
 
 ### 3. 写入本地环境变量
 
