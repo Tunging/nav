@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import worker from '../worker/index.js';
 
 // ===== 内存 D1 mock =====
-// 只实现 Worker 实际用到的 SQL 子集；零 npm 依赖，且可记录 batch 内容用于原子性断言。
+// 只实现 Worker 实际用到的 SQL 子集（插入 / 查询 / 删除）；零 npm 依赖，可记录 batch 内容用于原子性断言。
 const PRIMARY_KEY = { cards: 'id', settings: 'key', hot_search: 'id', meta: 'key' };
 
 function normalizeSql(sql) {
@@ -103,7 +103,7 @@ class Statement {
       return { rows: [], success: true };
     }
 
-    // SELECT：支持聚合别名、投影列、WHERE 与 ORDER BY
+    // SELECT：支持投影列、WHERE 与 ORDER BY
     const select = sql.match(/^SELECT\s+(.+?)\s+FROM\s+(\w+)(?:\s+WHERE\s+(.+?))?(?:\s+ORDER BY\s+(.+?))?$/i);
     if (select) {
       const fieldsText = select[1];
@@ -131,15 +131,6 @@ class Statement {
         });
       }
 
-      // 两个聚合查询用于卡片新增时计算 sort_order
-      if (/^COALESCE\(\s*MAX\(sort_order\)\s*,\s*-1\s*\)\s+AS\s+m$/i.test(fieldsText)) {
-        const max = rows.reduce((result, row) => Math.max(result, Number(row.sort_order)), -Infinity);
-        return { rows: [{ m: rows.length ? max : -1 }], success: true };
-      }
-      if (/^COUNT\(\*\)\s+AS\s+c$/i.test(fieldsText)) {
-        return { rows: [{ c: rows.length }], success: true };
-      }
-
       const fields = fieldsText.trim() === '*' ? null : fieldsText.split(',').map(part => part.trim());
       const projected = rows.map(row => fields
         ? Object.fromEntries(fields.map(field => [field, row[field]]))
@@ -162,28 +153,6 @@ class Statement {
         }
       }
       return { rows: [], success: true };
-    }
-
-    // UPDATE：SET 赋值 + WHERE 条件
-    const update = sql.match(/^UPDATE\s+(\w+)\s+SET\s+(.+?)\s+WHERE\s+(.+)$/i);
-    if (update) {
-      const map = tables[update[1]];
-      if (!map) throw new Error(`mock D1 未知表: ${update[1]}`);
-      const cursor = { i: 0 };
-      const assignments = update[2].split(',').map(part => {
-        const matched = part.trim().match(/^(\w+)\s*=\s*(.+)$/);
-        if (!matched) throw new Error(`mock D1 不支持的 SET: ${part}`);
-        return [matched[1], readToken(matched[2], this.params, cursor)];
-      });
-      const where = parseComparison(update[3]);
-      const expected = readToken(where.value, this.params, cursor);
-      let changes = 0;
-      for (const row of map.values()) {
-        if (!matchRow(row, where.column, expected, where.op)) continue;
-        for (const [column, value] of assignments) row[column] = value;
-        changes += 1;
-      }
-      return { rows: [], success: true, changes };
     }
 
     throw new Error(`mock D1 不支持的 SQL: ${sql}`);
@@ -247,8 +216,10 @@ class D1Mock {
 // ===== 测试辅助 =====
 const ORIGIN = 'https://nav.example';
 const TEST_PASSWORD = crypto.randomBytes(16).toString('hex'); // 仅用于本次测试的随机口令
+const SETTINGS_KEY_COUNT = 6; // worker/index.js 的 SETTINGS_KEYS 长度
 
-function pbkdf2Hash(password, iterations = 150000) {
+// 默认 100000：Workers 运行时的 PBKDF2 迭代上限，生产环境只能用这个值
+function pbkdf2Hash(password, iterations = 100000) {
   const salt = crypto.randomBytes(16);
   const digest = crypto.pbkdf2Sync(password, salt, iterations, 32, 'sha256');
   return `pbkdf2$${iterations}$${salt.toString('hex')}$${digest.toString('hex')}`;
@@ -369,13 +340,11 @@ test('OPTIONS 预检无需认证直接 204，无 Origin 的非浏览器写请求
   const loggedOut = await api(env, '/api/logout', { method: 'POST', token }); // 同样不带 Origin
   assert.equal(loggedOut.status, 200);
   assert.equal(env.DB.meta(sessionKey(token)), null, '登出应吊销服务端会话');
-  const afterLogout = await api(env, '/api/settings', {
-    method: 'PUT', body: { key: 'engine', value: 'bing' }, token
-  });
-  assert.equal(afterLogout.status, 401, '吊销后的 token 不能继续写');
+  const afterLogout = await api(env, '/api/state', { token });
+  assert.equal(afterLogout.status, 401, '吊销后的 token 不能再读也不能再写');
 });
 
-test('PBKDF2 新格式登录成功：返回 token/Cookie，库中只保存 token 哈希', async () => {
+test('PBKDF2 新格式登录成功：返回 token，库中只保存 token 哈希，不再下发 Cookie', async () => {
   const env = makeEnv({ passwordHash: HASH_PBKDF2 });
   const before = Date.now();
   const { status, data, response } = await login(env);
@@ -386,18 +355,24 @@ test('PBKDF2 新格式登录成功：返回 token/Cookie，库中只保存 token
   assert.ok(data.token.length >= 32);
   assert.ok(data.expiresAt >= before + 24 * 60 * 60 * 1000);
   assert.ok(data.expiresAt <= after + 24 * 60 * 60 * 1000);
-
-  const cookie = response.headers.get('Set-Cookie') || '';
-  assert.match(cookie, /^nav_session=/);
-  assert.match(cookie, /HttpOnly/);
-  assert.match(cookie, /SameSite=None/);
-  assert.match(cookie, /Secure/);
-  assert.match(cookie, /Max-Age=86400/);
+  // 唯一凭据是 Bearer token；再发 Cookie 就会重新出现「读得到、写不了」的双通道
+  assert.equal(response.headers.get('Set-Cookie'), null);
 
   const stored = env.DB.meta(sessionKey(data.token));
   assert.ok(stored, '会话应写入 meta 表 session:<sha256(token)>');
   assert.deepEqual(JSON.parse(stored.value), { exp: data.expiresAt });
   assert.equal(JSON.stringify([...env.DB.tables.meta.values()]).includes(data.token), false, '明文 token 不得入库');
+});
+
+test('Cookie 不再是凭据：只带 Cookie 的请求返回 401', async () => {
+  const env = makeEnv();
+  const { data } = await login(env);
+  const read = await api(env, '/api/state', { cookie: data.token });
+  assert.equal(read.status, 401, 'GET 只读也不再认 Cookie');
+  const write = await api(env, '/api/state', {
+    method: 'PUT', body: { engine: 'bing', cards: [], hotSearch: [] }, cookie: data.token
+  });
+  assert.equal(write.status, 401, '写接口本来就不认 Cookie');
 });
 
 test('旧版 salt:sha256 格式密码哈希仍可登录', async () => {
@@ -414,6 +389,47 @@ test('密码错误返回 401 且不创建会话', async () => {
   assert.equal(status, 401);
   assert.equal(data.error, '密码错误');
   assert.equal(env.DB.tables.meta.size, 0);
+});
+
+test('PBKDF2 迭代次数超过 Workers 上限时报配置错误，不伪装成密码错误', async () => {
+  // 150000 次在 Node 里能算，在 Workers 里一定失败；必须报成服务端配置问题
+  const env = makeEnv({ passwordHash: pbkdf2Hash(TEST_PASSWORD, 150000) });
+  const { status, data } = await login(env);
+  assert.equal(status, 500);
+  assert.match(data.error, /迭代次数/);
+  assert.match(data.error, /hash-password\.mjs/);
+  assert.equal(env.DB.tables.meta.size, 0, '配置错误不得创建会话');
+});
+
+test('同一 IP 连续 10 次密码错误后返回 429，其他 IP 不受影响', async () => {
+  const env = makeEnv();
+  const ip = '198.51.100.99';
+  for (let i = 0; i < 10; i += 1) {
+    const attempt = await login(env, 'wrong-' + i, { headers: { 'CF-Connecting-IP': ip } });
+    assert.equal(attempt.status, 401, `第 ${i + 1} 次错误应是 401`);
+  }
+  const blocked = await login(env, TEST_PASSWORD, { headers: { 'CF-Connecting-IP': ip } });
+  assert.equal(blocked.status, 429);
+  assert.match(blocked.data.error, /过于频繁/);
+  assert.ok(Number(blocked.response.headers.get('Retry-After')) > 0);
+  assert.equal(env.DB.tables.meta.size, 0, '被限流的请求不应创建会话');
+
+  const other = await login(env, TEST_PASSWORD, { headers: { 'CF-Connecting-IP': '198.51.100.100' } });
+  assert.equal(other.status, 200, '其他 IP 不受影响');
+});
+
+test('登录成功后失败计数清零', async () => {
+  const env = makeEnv();
+  const ip = '198.51.100.101';
+  for (let i = 0; i < 6; i += 1) {
+    await login(env, 'wrong-' + i, { headers: { 'CF-Connecting-IP': ip } });
+  }
+  const ok = await login(env, TEST_PASSWORD, { headers: { 'CF-Connecting-IP': ip } });
+  assert.equal(ok.status, 200);
+  for (let i = 0; i < 9; i += 1) {
+    const attempt = await login(env, 'wrong-again-' + i, { headers: { 'CF-Connecting-IP': ip } });
+    assert.equal(attempt.status, 401, '清零后再错 9 次仍应是 401，不该被锁');
+  }
 });
 
 test('写请求的 Origin 不在 ALLOWED_ORIGINS 时返回 403', async () => {
@@ -459,65 +475,11 @@ test('Content-Type 非 application/json 返回 400，带 charset 的合法类型
 test('JSON 数组等非对象 body 返回 400', async () => {
   const env = makeEnv();
   const { data } = await login(env);
-  const result = await api(env, '/api/settings', {
+  const result = await api(env, '/api/state', {
     method: 'PUT', rawBody: '[]', token: data.token
   });
   assert.equal(result.status, 400);
   assert.match(result.data.error, /JSON 对象/);
-});
-
-test('Cookie-only 写请求返回 401，Bearer 写成功；GET 只读仍可用 Cookie', async () => {
-  const env = makeEnv();
-  const { data } = await login(env);
-  const token = data.token;
-
-  const cookieWrite = await api(env, '/api/settings', {
-    method: 'PUT', body: { key: 'engine', value: 'bing' }, cookie: token
-  });
-  assert.equal(cookieWrite.status, 401);
-  assert.match(cookieWrite.data.error, /未登录/);
-
-  const cookieRead = await api(env, '/api/state', { cookie: token });
-  assert.equal(cookieRead.status, 200, 'GET 只读接口允许 Cookie 会话');
-
-  const bearerWrite = await api(env, '/api/settings', {
-    method: 'PUT', body: { key: 'engine', value: 'bing' }, token
-  });
-  assert.equal(bearerWrite.status, 200);
-  assert.deepEqual(JSON.parse(env.DB.get('settings', 'engine').value), 'bing');
-});
-
-test('settings 非法或空 key 返回 400', async () => {
-  const env = makeEnv();
-  const { data } = await login(env);
-  for (const key of ['not_allowed', '', null]) {
-    const result = await api(env, '/api/settings', {
-      method: 'PUT', body: { key, value: 1 }, token: data.token
-    });
-    assert.equal(result.status, 400, `非法 key=${String(key)} 应被拒绝`);
-    assert.match(result.data.error, /没有合法的 settings key/);
-  }
-  assert.equal(env.DB.batches.length, 0, '非法 key 不应触发任何写库批次');
-});
-
-test('settings 合法写入与 meta.updated_at 在同一个 batch 中提交', async (t) => {
-  const clock = useFakeClock(t);
-  const env = makeEnv();
-  const { data } = await login(env);
-  const result = await api(env, '/api/settings', {
-    method: 'PUT', body: { key: 'engine', value: 'bing' }, token: data.token
-  });
-  assert.equal(result.status, 200);
-  assert.deepEqual(JSON.parse(env.DB.get('settings', 'engine').value), 'bing');
-  assert.equal(env.DB.get('settings', 'engine').updated_at, clock.value);
-  assert.equal(env.DB.updatedAt(), clock.value);
-
-  const batch = env.DB.lastBatch;
-  assert.equal(batch.length, 2, '设置写入和 updated_at 必须同批');
-  assert.equal(batch[0].sql, 'INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)');
-  assert.deepEqual(batch[0].params.slice(0, 3), ['engine', '"bing"', clock.value]);
-  assert.equal(batch[1].sql, "INSERT OR REPLACE INTO meta(key, value) VALUES('updated_at', ?)");
-  assert.deepEqual(batch[1].params, [String(clock.value)]);
 });
 
 test('extra_json 中的 url/id/title 不能覆盖卡片规范列', async () => {
@@ -554,16 +516,14 @@ test('extra_json 中的 url/id/title 不能覆盖卡片规范列', async () => {
   assert.equal(state.data.cards[0].badge, 'ok', '非规范字段仍应保留');
 });
 
-test('过期会话写请求返回 401，并从 meta 表删除该行', async () => {
+test('过期会话读请求返回 401，并从 meta 表删除该行', async () => {
   const env = makeEnv();
   const token = 'expired-token';
   env.DB.seed('meta', {
     key: sessionKey(token),
     value: JSON.stringify({ exp: Date.now() - 1000 })
   });
-  const result = await api(env, '/api/settings', {
-    method: 'PUT', body: { key: 'engine', value: 'bing' }, token
-  });
+  const result = await api(env, '/api/state', { token });
   assert.equal(result.status, 401);
   assert.match(result.data.error, /未登录/);
   assert.equal(env.DB.meta(sessionKey(token)), null, '校验时发现过期应立即删除');
@@ -649,105 +609,28 @@ test('登录时扫描过期会话 all() 抛错时返回 503，不降级为 500',
   assert.match(result.data.error, /数据库暂时不可用/);
 });
 
-test('卡片新增/更新/删除都会刷新 meta.updated_at', async (t) => {
-  const clock = useFakeClock(t);
-  const env = makeEnv();
-  const { data } = await login(env);
-  const token = data.token;
-
-  const created = await api(env, '/api/cards', {
-    method: 'POST', body: { id: 'c1', title: '旧标题', url: 'https://a.example/' }, token
-  });
-  assert.equal(created.status, 201);
-  assert.equal(env.DB.updatedAt(), clock.value);
-  assert.equal(env.DB.get('cards', 'c1').title, '旧标题');
-
-  clock.advance(1000);
-  const updated = await api(env, '/api/cards/c1', {
-    method: 'PUT', body: { title: '新标题', url: 'https://b.example/' }, token
-  });
-  assert.equal(updated.status, 200);
-  assert.equal(env.DB.updatedAt(), clock.value);
-  assert.equal(env.DB.get('cards', 'c1').title, '新标题');
-  assert.equal(env.DB.get('cards', 'c1').url, 'https://b.example/');
-
-  clock.advance(1000);
-  const deleted = await api(env, '/api/cards/c1', { method: 'DELETE', token });
-  assert.equal(deleted.status, 200);
-  assert.equal(env.DB.updatedAt(), clock.value);
-  assert.equal(env.DB.get('cards', 'c1'), null);
-});
-
 test('请求体超过 1MB 返回 413（声明长度与实际长度均校验）', async () => {
   const env = makeEnv();
   const { data } = await login(env);
   const token = data.token;
 
-  const declared = await api(env, '/api/settings', {
+  const declared = await api(env, '/api/state', {
     method: 'PUT',
-    body: { key: 'engine', value: 'tiny' },
+    body: { engine: 'google', cards: [], hotSearch: [] },
     token,
     headers: { 'Content-Length': String(1024 * 1024 + 1) }
   });
   assert.equal(declared.status, 413);
   assert.match(declared.data.error, /1MB/);
 
-  const oversized = await api(env, '/api/settings', {
+  const oversized = await api(env, '/api/state', {
     method: 'PUT',
-    body: { key: 'engine', value: 'x'.repeat(1024 * 1024 + 10) },
+    body: { engine: 'x'.repeat(1024 * 1024 + 10), cards: [], hotSearch: [] },
     token
   });
   assert.equal(oversized.status, 413);
   assert.match(oversized.data.error, /1MB/);
   assert.equal(env.DB.get('settings', 'engine'), null, '超限请求不应写库');
-});
-
-test('重复卡片 id 触发主键冲突，返回 409', async (t) => {
-  // Worker 会把主键冲突的真实原因写入日志；测试里临时静音以保持输出整洁
-  const originalError = console.error;
-  console.error = () => {};
-  t.after(() => { console.error = originalError; });
-
-  const env = makeEnv();
-  const { data } = await login(env);
-  const card = { id: 'dup-1', title: '卡片', url: 'https://a.example/' };
-  const first = await api(env, '/api/cards', { method: 'POST', body: card, token: data.token });
-  assert.equal(first.status, 201);
-  const second = await api(env, '/api/cards', { method: 'POST', body: card, token: data.token });
-  assert.equal(second.status, 409);
-  assert.match(second.data.error, /资源已存在/);
-  assert.equal(env.DB.get('cards', 'dup-1').title, '卡片', '冲突后原数据不变');
-});
-
-test('热搜更新与卡片排序写路径同样刷新 meta.updated_at', async (t) => {
-  const clock = useFakeClock(t);
-  const env = makeEnv();
-  const { data } = await login(env);
-  const token = data.token;
-
-  for (const id of ['c1', 'c2']) {
-    const created = await api(env, '/api/cards', {
-      method: 'POST', body: { id, title: id, url: 'https://a.example/' }, token
-    });
-    assert.equal(created.status, 201);
-  }
-
-  clock.advance(1000);
-  const hot = await api(env, '/api/hot', {
-    method: 'POST', body: { items: [{ title: '热搜', url: 'https://b.example/' }] }, token
-  });
-  assert.equal(hot.status, 200);
-  assert.equal(env.DB.updatedAt(), clock.value);
-  assert.equal(env.DB.tables.hot_search.size, 1);
-
-  clock.advance(1000);
-  const reorder = await api(env, '/api/cards/reorder', {
-    method: 'PATCH', body: { ids: ['c2', 'c1'] }, token
-  });
-  assert.equal(reorder.status, 200);
-  assert.equal(env.DB.updatedAt(), clock.value);
-  assert.equal(env.DB.get('cards', 'c2').sort_order, 0);
-  assert.equal(env.DB.get('cards', 'c1').sort_order, 1);
 });
 
 test('state 整包 PUT 校验数量与 URL 协议，成功后 GET 可读取同步数据', async () => {
@@ -810,4 +693,99 @@ test('state 整包 PUT 校验数量与 URL 协议，成功后 GET 可读取同�
   assert.equal(state.data.hotSearch.length, 1);
   assert.equal(state.data.hotSearch[0].title, '热搜');
   assert.equal(state.data.updatedAt, saved.data.updatedAt);
+});
+
+test('整包 PUT 把设置、卡片、热搜和 updated_at 放进同一个 batch', async (t) => {
+  const clock = useFakeClock(t);
+  const env = makeEnv();
+  const { data } = await login(env);
+  const result = await api(env, '/api/state', {
+    method: 'PUT',
+    body: {
+      engine: 'google',
+      cards: [{ id: 'c1', title: '卡片', url: 'https://a.example/' }],
+      hotSearch: [{ title: '热搜', url: 'https://b.example/' }]
+    },
+    token: data.token
+  });
+  assert.equal(result.status, 200);
+  assert.equal(result.data.updatedAt, clock.value);
+  assert.equal(env.DB.updatedAt(), clock.value);
+
+  const batch = env.DB.lastBatch;
+  const settingsInserts = batch.filter(s => s.sql.startsWith('INSERT OR REPLACE INTO settings'));
+  assert.equal(settingsInserts.length, SETTINGS_KEY_COUNT, '所有设置键都要写入');
+  assert.deepEqual(settingsInserts[0].params.slice(0, 3), ['engine', '"google"', clock.value]);
+  assert.ok(batch.some(s => s.sql === 'DELETE FROM cards'));
+  assert.ok(batch.some(s => s.sql.startsWith('INSERT INTO cards')));
+  assert.ok(batch.some(s => s.sql === 'DELETE FROM hot_search'));
+  assert.ok(batch.some(s => s.sql.startsWith('INSERT INTO hot_search')));
+  assert.deepEqual(batch.at(-1), {
+    sql: "INSERT OR REPLACE INTO meta(key, value) VALUES('updated_at', ?)",
+    params: [String(clock.value)]
+  }, 'updated_at 必须和这次写入一起提交');
+});
+
+test('整包 PUT 带着过期的 baseUpdatedAt 时返回 409 且不覆盖', async (t) => {
+  const clock = useFakeClock(t);
+  const env = makeEnv();
+  const { data } = await login(env);
+  const token = data.token;
+
+  const first = await api(env, '/api/state', {
+    method: 'PUT', body: { engine: 'google', cards: [], hotSearch: [] }, token
+  });
+  assert.equal(first.status, 200);
+  const staleVersion = first.data.updatedAt;
+
+  clock.advance(1000);
+  // 另一台设备/标签页先写了一次
+  const other = await api(env, '/api/state', {
+    method: 'PUT', body: { engine: 'bing', cards: [], hotSearch: [] }, token
+  });
+  assert.equal(other.status, 200);
+
+  const batchesBefore = env.DB.batches.length;
+  const stale = await api(env, '/api/state', {
+    method: 'PUT',
+    body: { engine: 'duckduckgo', cards: [], hotSearch: [], baseUpdatedAt: staleVersion },
+    token
+  });
+  assert.equal(stale.status, 409);
+  assert.match(stale.data.error, /已在别处更新/);
+  assert.equal(stale.data.updatedAt, other.data.updatedAt, '冲突响应要带上当前版本，客户端才知道该拉取');
+  assert.equal(env.DB.batches.length, batchesBefore, '冲突时不应触发任何写库批次');
+  assert.deepEqual(JSON.parse(env.DB.get('settings', 'engine').value), 'bing', '不能覆盖别处的写入');
+
+  // 先拉取再写就正常通过
+  const state = await api(env, '/api/state', { token });
+  const fresh = await api(env, '/api/state', {
+    method: 'PUT',
+    body: { ...state.data, engine: 'baidu', baseUpdatedAt: state.data.updatedAt },
+    token
+  });
+  assert.equal(fresh.status, 200);
+  assert.deepEqual(JSON.parse(env.DB.get('settings', 'engine').value), 'baidu');
+});
+
+test('已删除的接口一律 404', async () => {
+  const env = makeEnv();
+  const { data } = await login(env);
+  const cases = [
+    ['PUT', '/api/settings'],
+    ['POST', '/api/hot'],
+    ['POST', '/api/cards'],
+    ['PUT', '/api/cards/c1'],
+    ['DELETE', '/api/cards/c1'],
+    ['PATCH', '/api/cards/reorder'],
+    ['GET', '/api/export']
+  ];
+  for (const [method, path] of cases) {
+    const result = await api(env, path, {
+      method,
+      body: ['GET', 'DELETE'].includes(method) ? undefined : {},
+      token: data.token
+    });
+    assert.equal(result.status, 404, `${method} ${path} 应该已经没有实现`);
+  }
 });

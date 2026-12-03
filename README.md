@@ -48,7 +48,7 @@ npx wrangler login
 npx wrangler d1 create nav-db-dev
 ```
 
-把命令输出的 `database_id` 填入 `wrangler.toml` 中 `[env.dev.d1_databases]` 的 `database_id`（当前是占位值 `00000000-0000-0000-0000-000000000000`）。**绝不能填入生产库 ID**；`env.dev` 必须始终指向独立开发库。
+把命令输出的 `database_id` 填入 `wrangler.toml` 中 `[env.dev.d1_databases]` 的 `database_id`。仓库里现有的值指向已创建的 `nav-db-dev`，换机器重搭时按新库 ID 替换。**绝不能填入生产库 ID**；`env.dev` 必须始终指向独立开发库。
 
 ### 2. 生成管理员密码哈希
 
@@ -141,10 +141,11 @@ npx wrangler d1 migrations apply nav-db --remote --env production
 ## 检查与测试
 
 ```bash
-npm run check
+npm run check   # 四个 JS 文件的语法检查
+npm test        # node:test 契约测试，零 npm 依赖
 ```
 
-`npm test` 已指向 `node --test test/*.test.mjs`，测试文件将在后续批次补充；在此之前该命令会因找不到测试文件而失败。
+测试用内存里的 D1 mock 跑 Worker 的全部接口（登录、会话、限流、整包读写、版本冲突），`npm test` 已经可用，CI（`.github/workflows/ci.yml`）会在推送到 `main` 和 PR 时跑同样两步。
 
 ## 部署
 
@@ -172,7 +173,7 @@ npm run deploy
 
 ## 安全提示
 
-- `env.dev` 的数据库 ID 只能是独立开发库；未创建前保留占位值即可，绝不可写入生产 D1 的 ID。顶层配置不声明 D1 绑定，避免任何环境误继承生产库。
+- `env.dev` 的数据库 ID 只能是独立开发库，绝不可写入生产 D1 的 ID。顶层配置不声明 D1 绑定，避免任何环境误继承生产库。
 - `--local` 只操作本机 `.wrangler/` 下的模拟库；`--remote` 才会写云端。所有生产命令都必须显式带 `--env production`，且在写操作前备份。
 - `.dev.vars`、`.workbuddy/` 已被忽略；不要把密码、哈希或真实数据库 ID 写进提交内容。哈希只在服务端使用，不要写进前端文件。
 - 生成密码哈希时使用上面的 `read -rsp` 形式，避免明文密码进入 shell 历史。
@@ -207,8 +208,23 @@ npm run deploy
 
 回滚静态前端：`git revert <提交 SHA>` 后推送到 Pages 分支即可；数据库结构回滚只能依赖备份恢复，不能通过代码 revert 完成。
 
+## 数据同步与清理
+
+- **只有一个写接口**：前端所有修改（改设置、加卡片、删卡片、调整尺寸、拖拽排序、修改文件夹里的单个链接）都合并成一次 `PUT /api/state` 整包写入。写入是单事务：设置、卡片、热搜、`meta.updated_at` 一起成功或一起失败。
+- **唯一凭据是 Bearer token**：登录返回 token（存在 `sessionStorage`），服务端只认 `Authorization: Bearer`。关掉标签页就要重新登录，不再有「靠 Cookie 拉到数据、界面显示已登录、第一次保存却 401」的状态。
+- **覆盖保护**：整包写入时带上拉取时的 `updatedAt`，服务端发现库里已经更新就返回 409，不覆盖别处的改动；界面会提示先去「从 D1 拉取」。导入 / 恢复默认后的首次写入不带版本号，是明确的整包覆盖。
+- **登录限流**：同一 IP 连错 10 次密码锁 10 分钟（单个 Worker 实例的内存计数，换边缘节点会重新计数，作用是抬高暴力破解成本）。
+- 会话存在 `meta` 表的 `session:<sha256(token)>`；过期会话在每次登录时清理。
+
+## 操作方式
+
+- **右键卡片**：打开链接、编辑、改宽度 / 高度（1·2·4 格 / 1·2 格）、删除。
+- **右键文件夹里的应用**：打开、编辑这一个链接、删除。
+- **手机**：长按卡片 500ms 弹出同一个菜单，以小屏底部抽屉展示，点击区域 44px；也可以点右下角铅笔进编辑模式拖拽排序。
+- 菜单之外的改动入口：左侧工具栏的「添加网址」「组件管理」，右下角的编辑模式开关，齿轮里的设置与 D1 同步。
+
 ## 已知待办
 
-- 自动化测试与 CI 尚未加入；测试文件由后续批次补充。
-- 开发库 `database_id` 为占位值，需在 Cloudflare 创建开发库后手动填入。
+- 开发库 `database_id` 已指向独立开发库，新建环境时仍需按上面步骤重新创建并填写。
 - 旧版「盐 + SHA-256」哈希仍被兼容，存量环境可逐步迁移到 PBKDF2；新环境一律使用 `scripts/hash-password.mjs` 生成的 PBKDF2 哈希。
+- 整包写入是「最后写入者赢」加版本校验；两人同时改同一份数据时，后提交的一方会被拦下来拉取，不会自动合并。

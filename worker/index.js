@@ -9,6 +9,13 @@ const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_CARDS = 500;
 const MAX_HOT_SEARCH = 100;
 const MIN_PBKDF2_ITERATIONS = 100000;
+// Workers 运行时的 PBKDF2 迭代上限就是 10 万；更高的哈希在线上永远验不过，属于配置错误
+const MAX_PBKDF2_ITERATIONS = 100000;
+// 登录失败限流：按 IP 在单个实例的内存里计数，连错 10 次锁 10 分钟
+const LOGIN_MAX_FAILURES = 10;
+const LOGIN_BLOCK_MS = 10 * 60 * 1000;
+const LOGIN_MAX_TRACKED = 1000;
+const loginFailures = new Map();
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -23,8 +30,7 @@ function corsHeaders(request, env) {
   const allowed = String(env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
   if (origin && allowed.includes(origin)) {
     headers['Access-Control-Allow-Origin'] = origin;
-    headers['Access-Control-Allow-Credentials'] = 'true';
-    headers['Access-Control-Allow-Methods'] = 'GET,POST,PUT,PATCH,DELETE,OPTIONS';
+    headers['Access-Control-Allow-Methods'] = 'GET,PUT,POST,OPTIONS';
     headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization';
   }
   return headers;
@@ -120,6 +126,11 @@ async function verifyPassword(input, stored) {
     if (parts.length !== 4) return false;
     const iterations = Number(parts[1]);
     if (!Number.isInteger(iterations) || iterations < MIN_PBKDF2_ITERATIONS) return false;
+    // 超过运行时上限的哈希永远不会成功，必须报成配置错误：
+    // 否则线上登录只会返回"密码错误"，日志里一点线索都没有。
+    if (iterations > MAX_PBKDF2_ITERATIONS) {
+      throw new HttpError(500, 'ADMIN_PASSWORD_HASH 的 PBKDF2 迭代次数超过 Workers 上限 100000，请用 scripts/hash-password.mjs 重新生成');
+    }
     try {
       const salt = hexToBytes(parts[2]);
       const expected = parts[3].toLowerCase();
@@ -225,24 +236,34 @@ async function revokeSession(token, env) {
   await env.DB.prepare('DELETE FROM meta WHERE key=?').bind(SESSION_PREFIX + await sha256Hex(token)).run();
 }
 
-function safeDecodeURIComponent(value) {
-  try { return decodeURIComponent(value); } catch (_) { return ''; }
+// 单实例内存计数：换一个边缘节点就重新计数，作用是抬高暴力破解成本，不是硬墙。
+function loginBlockRemaining(ip) {
+  const entry = loginFailures.get(ip);
+  if (!entry) return 0;
+  const left = entry.blockedUntil - Date.now();
+  return left > 0 ? left : 0;
 }
 
-function getCookie(request, name) {
-  const header = request.headers.get('Cookie') || '';
-  for (const part of header.split(';')) {
-    const idx = part.indexOf('=');
-    if (idx < 0) continue;
-    if (part.slice(0, idx).trim() === name) return safeDecodeURIComponent(part.slice(idx + 1).trim());
+function recordLoginFailure(ip) {
+  if (loginFailures.size > LOGIN_MAX_TRACKED) {
+    const now = Date.now();
+    for (const [key, entry] of loginFailures) {
+      if (entry.blockedUntil <= now && entry.count === 0) loginFailures.delete(key);
+    }
+    // 极端情况下还是太大就直接清空：宁可短暂放宽，也不让内存无限增长
+    if (loginFailures.size > LOGIN_MAX_TRACKED) loginFailures.clear();
   }
-  return '';
+  const entry = loginFailures.get(ip) || { count: 0, blockedUntil: 0 };
+  entry.count += 1;
+  if (entry.count >= LOGIN_MAX_FAILURES) {
+    entry.blockedUntil = Date.now() + LOGIN_BLOCK_MS;
+    entry.count = 0;
+  }
+  loginFailures.set(ip, entry);
 }
 
-function sessionCookie(token, request, maxAge) {
-  const isHttps = request.url.startsWith('https:');
-  const sameSite = isHttps ? 'SameSite=None; Secure' : 'SameSite=Lax';
-  return 'nav_session=' + encodeURIComponent(token) + '; Path=/; HttpOnly; ' + sameSite + '; Max-Age=' + maxAge;
+function clearLoginFailures(ip) {
+  loginFailures.delete(ip);
 }
 
 function getBearer(request) {
@@ -250,12 +271,10 @@ function getBearer(request) {
   return header.startsWith('Bearer ') ? header.slice(7).trim() : '';
 }
 
-// 默认保留 Cookie/Bearer 双通道；写接口传入 bearerOnly=true 时只接受 Bearer 会话
-async function requireAuth(request, env, bearerOnly) {
-  if (!bearerOnly) {
-    const cookieToken = getCookie(request, 'nav_session');
-    if (await verifySession(cookieToken, env)) return true;
-  }
+// 唯一凭据是 Bearer token（浏览器里存在 sessionStorage，关掉标签页就失效）。
+// 以前还有一条 Cookie 通道：读接口认 Cookie、写接口只认 Bearer，
+// 结果新标签页靠 Cookie 拉到数据、界面显示"已登录"，第一次保存就 401。整条删掉。
+async function requireAuth(request, env) {
   return verifySession(getBearer(request), env);
 }
 
@@ -341,6 +360,11 @@ function touchUpdatedAt(env, now) {
   return env.DB.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES('updated_at', ?)").bind(String(now));
 }
 
+async function readUpdatedAt(env) {
+  const row = await env.DB.prepare("SELECT value FROM meta WHERE key='updated_at'").first();
+  return Number(row?.value || 0);
+}
+
 async function getState(env) {
   const settingsRows = await env.DB.prepare('SELECT key, value FROM settings').all();
   const settings = {};
@@ -349,7 +373,6 @@ async function getState(env) {
   }
   const cardRows = await env.DB.prepare('SELECT * FROM cards ORDER BY sort_order ASC').all();
   const hotRows = await env.DB.prepare('SELECT * FROM hot_search ORDER BY sort_order ASC').all();
-  const metaRows = await env.DB.prepare("SELECT key, value FROM meta WHERE key='updated_at'").all();
   return {
     version: settings.version == null ? 1 : settings.version,
     engine: settings.engine || 'baidu',
@@ -359,7 +382,7 @@ async function getState(env) {
     categories: settings.categories || [{ id: 'home', name: '主页' }],
     hotSearch: (hotRows.results || []).map(r => ({ title: r.title, url: r.url })),
     cards: (cardRows.results || []).map(rowToCard),
-    updatedAt: Number((metaRows.results || [])[0]?.value || 0)
+    updatedAt: await readUpdatedAt(env)
   };
 }
 
@@ -407,30 +430,34 @@ async function handleApi(request, env) {
     if (!env.ADMIN_PASSWORD_HASH) {
       return json({ error: '服务端未配置 ADMIN_PASSWORD_HASH' }, 500, request, env);
     }
+    const clientIp = request.headers.get('CF-Connecting-IP') || 'unknown';
+    const blockedFor = loginBlockRemaining(clientIp);
+    if (blockedFor > 0) {
+      return json({ error: '登录尝试过于频繁，请稍后再试' }, 429, request, env, {
+        'Retry-After': String(Math.ceil(blockedFor / 1000))
+      });
+    }
     const body = await readJson(request);
     if (typeof body.password !== 'string' || !body.password) {
       return json({ error: '缺少密码' }, 400, request, env);
     }
     const valid = await verifyPassword(body.password, env.ADMIN_PASSWORD_HASH);
-    if (!valid) return json({ error: '密码错误' }, 401, request, env);
+    if (!valid) {
+      recordLoginFailure(clientIp);
+      return json({ error: '密码错误' }, 401, request, env);
+    }
+    clearLoginFailures(clientIp);
     const { token, exp } = await createSession(env);
-    return json({ ok: true, expiresAt: exp, token }, 200, request, env, {
-      'Set-Cookie': sessionCookie(token, request, SESSION_MAX_AGE)
-    });
+    return json({ ok: true, expiresAt: exp, token }, 200, request, env);
   }
 
   if (path === '/api/logout' && method === 'POST') {
-    // 仅登出保留 Cookie 通道：无论 Cookie 还是 Bearer 登录，都要吊销服务端会话
-    await revokeSession(getCookie(request, 'nav_session'), env);
     await revokeSession(getBearer(request), env);
-    return json({ ok: true }, 200, request, env, {
-      'Set-Cookie': sessionCookie('', request, 0)
-    });
+    return json({ ok: true }, 200, request, env);
   }
 
-  // 除 GET 只读与 logout 外，所有写接口只接受 Bearer 会话
-  const bearerOnly = isWrite && path !== '/api/logout';
-  if (!(await requireAuth(request, env, bearerOnly))) {
+  // 除了登录和登出，所有读写都要 Bearer 会话
+  if (!(await requireAuth(request, env))) {
     return json({ error: '未登录或登录已过期' }, 401, request, env);
   }
 
@@ -442,115 +469,16 @@ async function handleApi(request, env) {
     const body = await readJson(request);
     const cards = validateCards(body.cards === undefined ? [] : body.cards);
     const hotSearch = validateHotItems(body.hotSearch === undefined ? [] : body.hotSearch);
+    // 客户端带上它读到数据时的 updated_at：别的标签页或设备已经写过就拒绝整包覆盖
+    const base = Number(body.baseUpdatedAt);
+    if (Number.isFinite(base) && base > 0) {
+      const current = await readUpdatedAt(env);
+      if (current !== base) {
+        return json({ error: '数据已在别处更新，请先拉取最新数据再修改', updatedAt: current }, 409, request, env);
+      }
+    }
     const now = Date.now();
     return json(await replaceState(env, { ...body, cards, hotSearch }, now), 200, request, env);
-  }
-
-  if (path === '/api/export' && method === 'GET') {
-    return json(await getState(env), 200, request, env);
-  }
-
-  if (path === '/api/settings' && method === 'PUT') {
-    const body = await readJson(request);
-    const pairs = body.key ? [[String(body.key), body.value]] : Object.entries(body);
-    const validPairs = pairs.filter(([key]) => SETTINGS_KEYS.includes(key));
-    if (!validPairs.length) {
-      return json({ error: '没有合法的 settings key' }, 400, request, env);
-    }
-    const now = Date.now();
-    const statements = validPairs.map(([key, value]) =>
-      env.DB.prepare('INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES(?,?,?)')
-        .bind(key, JSON.stringify(value), now));
-    // 设置写入与 updated_at 在同一个 batch 内原子提交
-    statements.push(touchUpdatedAt(env, now));
-    await env.DB.batch(statements);
-    return json({ ok: true }, 200, request, env);
-  }
-
-  if (path === '/api/hot' && method === 'POST') {
-    const body = await readJson(request);
-    const items = validateHotItems(body.items === undefined ? [] : body.items);
-    const now = Date.now();
-    const statements = [env.DB.prepare('DELETE FROM hot_search')];
-    items.forEach((item, index) => {
-      statements.push(env.DB.prepare('INSERT INTO hot_search(id, title, url, sort_order) VALUES(?,?,?,?)').bind(
-        'hot-' + index + '-' + crypto.randomUUID().slice(0, 8),
-        String(item.title || ''),
-        String(item.url || ''),
-        index
-      ));
-    });
-    statements.push(touchUpdatedAt(env, now));
-    await env.DB.batch(statements);
-    return json({ ok: true }, 200, request, env);
-  }
-
-  if (path === '/api/cards/reorder' && method === 'PATCH') {
-    const body = await readJson(request);
-    const ids = Array.isArray(body.ids) ? body.ids : [];
-    if (ids.length > MAX_CARDS) throw new HttpError(413, '卡片数量超过 ' + MAX_CARDS + ' 限制');
-    const now = Date.now();
-    const statements = ids.map((id, index) =>
-      env.DB.prepare('UPDATE cards SET sort_order=?, updated_at=? WHERE id=?').bind(index, now, String(id))
-    );
-    statements.push(touchUpdatedAt(env, now));
-    await env.DB.batch(statements);
-    return json({ ok: true }, 200, request, env);
-  }
-
-  if (path === '/api/cards' && method === 'POST') {
-    const body = validateCard(await readJson(request));
-    const now = Date.now();
-    const maxRow = await env.DB.prepare('SELECT COALESCE(MAX(sort_order), -1) AS m FROM cards').first();
-    const countRow = await env.DB.prepare('SELECT COUNT(*) AS c FROM cards').first();
-    if (Number(countRow?.c ?? 0) >= MAX_CARDS) throw new HttpError(413, '卡片数量超过 ' + MAX_CARDS + ' 限制');
-    const sortOrder = Number(maxRow?.m ?? -1) + 1;
-    const card = { ...body, id: String(body.id || crypto.randomUUID()) };
-    const statements = [
-      env.DB.prepare(
-        'INSERT INTO cards(id, category, type, title, subtitle, url, mark, color, cols, rows, sort_order, extra_json, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
-      ).bind(...cardToBindings(card, sortOrder, now)),
-      touchUpdatedAt(env, now)
-    ];
-    await env.DB.batch(statements);
-    return json({ ok: true, card: { ...card, sort_order: sortOrder } }, 201, request, env);
-  }
-
-  const cardMatch = path.match(/^\/api\/cards\/([^/]+)$/);
-  if (cardMatch) {
-    const id = safeDecodeURIComponent(cardMatch[1]);
-    if (!id) return json({ error: '非法卡片 id' }, 400, request, env);
-    if (method === 'PUT') {
-      const body = validateCard(await readJson(request));
-      const existing = await env.DB.prepare('SELECT * FROM cards WHERE id=?').bind(id).first();
-      if (!existing) return json({ error: '卡片不存在' }, 404, request, env);
-      const now = Date.now();
-      const card = { ...rowToCard(existing), ...body, id, created_at: existing.created_at };
-      const extra = Object.fromEntries(Object.entries(card).filter(([k]) => !CARD_BASE_KEYS.includes(k) && k !== 'created_at' && k !== 'updated_at'));
-      const statements = [
-        env.DB.prepare(
-          'UPDATE cards SET category=?, type=?, title=?, subtitle=?, url=?, mark=?, color=?, cols=?, rows=?, extra_json=?, updated_at=? WHERE id=?'
-        ).bind(
-          String(card.category || 'home'), String(card.type || 'link'), String(card.title || ''),
-          String(card.subtitle || ''), String(card.url || ''), String(card.mark || ''), String(card.color || ''),
-          Number(card.cols) || 1, Number(card.rows) || 1,
-          JSON.stringify(extra),
-          now, id
-        ),
-        touchUpdatedAt(env, now)
-      ];
-      await env.DB.batch(statements);
-      return json({ ok: true }, 200, request, env);
-    }
-    if (method === 'DELETE') {
-      const now = Date.now();
-      const statements = [
-        env.DB.prepare('DELETE FROM cards WHERE id=?').bind(id),
-        touchUpdatedAt(env, now)
-      ];
-      await env.DB.batch(statements);
-      return json({ ok: true }, 200, request, env);
-    }
   }
 
   return json({ error: 'Not found' }, 404, request, env);

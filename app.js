@@ -18,7 +18,6 @@
   ];
 
   const el = {
-    wallpaper: document.getElementById('wallpaper'),
     categoryNav: document.getElementById('categoryNav'),
     board: document.getElementById('board'),
     searchForm: document.getElementById('searchForm'),
@@ -30,7 +29,8 @@
     toast: document.getElementById('toast'),
     importFile: document.getElementById('importFile'),
     editToggle: document.getElementById('editToggle'),
-    mobileCategory: document.getElementById('mobileCategory')
+    mobileCategory: document.getElementById('mobileCategory'),
+    contextMenu: document.getElementById('contextMenu')
   };
 
   let data = loadData();
@@ -235,9 +235,13 @@
 
     // 卡片：逐项过滤并补全 id / type / category / cols / rows，文件夹子项单独校验
     if (Array.isArray(raw.cards)) {
+      // id 是 D1 主键，重复会让整包保存永远 409；导入的手写 JSON 里很常见，就地换新 id
+      const usedIds = new Set();
       out.cards = raw.cards.filter(isPlainObject).map(c => {
         const type = String(c.type || 'link');
-        const id = String(c.id || '').trim() || uid();
+        let id = String(c.id || '').trim() || uid();
+        if (usedIds.has(id)) id = uid();
+        usedIds.add(id);
         let category = String(c.category || '').trim() || 'home';
         if (!cats.some(x => x.id === category)) category = 'home';
         const card = { id, type, category, cols: gridNumber(c.cols, 1), rows: gridNumber(c.rows, 1) };
@@ -353,12 +357,14 @@
   async function apiFetch(path, options) {
     if (!api.baseUrl) throw new Error('未配置 Cloudflare API 地址');
     const opts = options || {};
-    const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+    const headers = { ...(opts.headers || {}) };
+    // 只有带 body 时才发 Content-Type：GET 保持简单请求，省掉一次 CORS 预检
+    if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
     if (api.token) headers.Authorization = 'Bearer ' + api.token;
+    // 不带 Cookie：服务端只认 Bearer，带上凭据只会让「看起来已登录」的假象回归
     const response = await fetch(api.baseUrl.replace(/\/$/, '') + path, {
       method: opts.method || 'GET',
       headers,
-      credentials: 'include',
       body: opts.body === undefined ? undefined : JSON.stringify(opts.body)
     });
     // 登录接口的 401 只是密码错误，不能清掉当前已有效的 token
@@ -366,7 +372,9 @@
     if (!response.ok) {
       let message = '';
       try { message = (await response.json()).error || ''; } catch (_) { /* ignore */ }
-      throw new Error('D1 API ' + response.status + (message ? '：' + message : ''));
+      const error = new Error('D1 API ' + response.status + (message ? '：' + message : ''));
+      error.status = response.status;
+      throw error;
     }
     return response.json();
   }
@@ -397,8 +405,8 @@
       if (showToast) toast('已从 D1 加载数据');
       return true;
     } catch (err) {
-      // 静默拉取也记录错误，但不弹 toast；401 已由 apiFetch 统一清除登录态
-      api.lastError = err.message;
+      // 静默拉取也记录错误，但不弹 toast；未登录不是故障，不往状态栏里塞红字
+      api.lastError = err.status === 401 ? '' : err.message;
       saveApi();
       updateApiStatus();
       if (showToast) toast(summarizeError(err), true);
@@ -410,8 +418,16 @@
     if (!api.baseUrl || !api.authed) return false;
     clearTimeout(apiTimer);
     apiTimer = null;
+    // 带上「我这份数据是从哪个版本改的」：别的标签页或设备已经写过，服务端会拒绝覆盖。
+    // 拿不到版本（刚导入、刚恢复默认）时不带，那是明确的整包覆盖。
+    const base = Number(data.updatedAt);
+    const body = Number.isFinite(base) && base > 0 ? { ...data, baseUpdatedAt: base } : { ...data };
     try {
-      await apiFetch('/api/state', { method: 'PUT', body: data });
+      const result = await apiFetch('/api/state', { method: 'PUT', body });
+      if (result && Number.isFinite(Number(result.updatedAt))) {
+        data.updatedAt = Number(result.updatedAt);
+        storageSet(DATA_KEY, JSON.stringify(data));
+      }
       api.lastError = '';
       markDirty(false);
       saveApi();
@@ -421,10 +437,12 @@
     } catch (err) {
       // 网络失败摘要进入状态栏；自动保存失败相同错误时不重复弹 toast
       const repeated = Boolean(auto && api.lastError === err.message);
+      const conflict = err.status === 409;
       api.lastError = err.message;
       saveApi();
       updateApiStatus();
-      if (!repeated) toast(summarizeError(err), true);
+      // 覆盖被拒不是坏事：数据都还在，只是要先拉取，所以按普通提示弹
+      if (!repeated) toast(conflict ? err.message : summarizeError(err), !conflict);
       return false;
     }
   }
@@ -474,6 +492,11 @@
   }
 
   function renderCategories() {
+    // 分类可能在导入或删除后消失：回落到「主页」，否则桌面一片空白、手机下拉却显示另一个分类
+    if (!data.categories.some(c => c.id === ui.activeCategory)) {
+      ui.activeCategory = data.categories.some(c => c.id === 'home') ? 'home' : data.categories[0].id;
+      saveUI();
+    }
     el.categoryNav.innerHTML = data.categories.map(c =>
       '<button type="button" tabindex="0" data-category="' + esc(c.id) + '" class="' + (c.id === ui.activeCategory ? 'active' : '') +
       '" aria-label="切换到' + esc(c.name) + '" aria-pressed="' + (c.id === ui.activeCategory ? 'true' : 'false') + '">' + esc(c.name) + '</button>'
@@ -539,8 +562,8 @@
           ).join('') + '</ol>';
       case 'folder':
         return '<div class="folder-head"><strong>' + esc(card.title || '文件夹') + '</strong><span>' + (card.items || []).length + ' 个应用</span></div>' +
-          '<div class="folder-grid">' + (card.items || []).map(item =>
-            '<div class="folder-app" tabindex="0" role="button" aria-label="打开应用：' + esc(item.name) + '" data-app-url="' + esc(item.url || '') + '"><i style="background:' + safeColor(item.color) + '">' + esc(item.mark) + '</i><span>' + esc(item.name) + '</span></div>'
+          '<div class="folder-grid">' + (card.items || []).map((item, index) =>
+            '<div class="folder-app" tabindex="0" role="button" aria-label="打开应用：' + esc(item.name) + '" data-app-url="' + esc(item.url || '') + '" data-app-index="' + index + '"><i style="background:' + safeColor(item.color) + '">' + esc(item.mark) + '</i><span>' + esc(item.name) + '</span></div>'
           ).join('') + '</div>';
       case 'mini':
         return '<h3>' + esc(card.title) + '</h3><p>' + esc(card.subtitle) + '</p><span class="mini-tag">' + esc(card.title) + '</span>';
@@ -971,6 +994,58 @@
     });
   }
 
+  // 文件夹里的单个应用：名字 / 网址 / 图标 / 颜色
+  function openLinkDialog(cardId, index) {
+    const card = findCard(cardId);
+    const item = card && Array.isArray(card.items) ? card.items[index] : null;
+    if (!item) return;
+    showModal(
+      '<div class="modal-head"><div><h2>编辑链接</h2><p class="sub">只改文件夹里的这一个应用。</p></div>' +
+      '<button class="close-x" type="button" data-close aria-label="关闭">×</button></div>' +
+      '<form id="linkForm"><div class="grid2">' +
+      '<div class="field"><label>名称</label><input name="name" value="' + esc(item.name) + '">' +
+      '<span class="field-error" data-error="name" hidden></span></div>' +
+      '<div class="field"><label>图标文字</label><input name="mark" value="' + esc(item.mark) + '" placeholder="留空取名称首字"></div>' +
+      '<div class="field full"><label>网址</label><input name="url" value="' + esc(item.url) + '" placeholder="https://...">' +
+      '<span class="field-error" data-error="url" hidden></span></div>' +
+      '<div class="field"><label>颜色（#RGB 或 #RRGGBB）</label><input name="color" value="' + esc(item.color) + '" placeholder="#5b7cfa">' +
+      '<span class="field-error" data-error="color" hidden></span></div>' +
+      '</div><div class="actions"><button type="submit" class="btn btn-primary">保存</button>' +
+      '<button type="button" class="btn" data-close>取消</button></div></form>'
+    );
+
+    const form = document.getElementById('linkForm');
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const fd = new FormData(form);
+      const name = String(fd.get('name') || '').trim();
+      if (!name) {
+        setFieldError(form, 'name', '请填写名称');
+        return;
+      }
+      const url = safeUrl(fd.get('url'));
+      if (!url) {
+        setFieldError(form, 'url', '网址无效，请输入 https://example.com 或 example.com');
+        return;
+      }
+      const rawColor = String(fd.get('color') || '').trim();
+      if (rawColor && !HEX_COLOR.test(rawColor)) {
+        setFieldError(form, 'color', '颜色需为 #RGB 或 #RRGGBB');
+        return;
+      }
+      card.items[index] = {
+        name,
+        url,
+        mark: String(fd.get('mark') || '').trim() || name.slice(0, 1),
+        color: safeColor(rawColor)
+      };
+      saveData();
+      renderBoard();
+      closeModal();
+      toast('链接已更新');
+    });
+  }
+
   function openCard(url) {
     const target = safeUrl(url);
     if (!target) return;
@@ -984,6 +1059,125 @@
     const app = target && target.closest ? target.closest('[data-app-url]') : null;
     if (app) { openCard(app.dataset.appUrl); return; }
     openCard(card.url);
+  }
+
+  // ===== 右键 / 长按菜单 =====
+  let menuTarget = null;
+  let longPressTimer = null;
+  let longPressPoint = null;
+  // 菜单弹出后的那一次 click 属于「打开菜单」，不能顺手把链接也打开
+  let suppressClickUntil = 0;
+
+  function findCard(id) {
+    return data.cards.find(c => c.id === id) || null;
+  }
+
+  function closeContextMenu() {
+    if (!el.contextMenu || el.contextMenu.hidden) return;
+    el.contextMenu.hidden = true;
+    el.contextMenu.innerHTML = '';
+    menuTarget = null;
+  }
+
+  function sizeChips(field, values, current) {
+    return '<div class="menu-group"><span>' + (field === 'cols' ? '宽度' : '高度') + '</span><div class="menu-chips">' +
+      values.map(n => '<button type="button" data-menu="size" data-field="' + field + '" data-value="' + n + '"' +
+        (Number(current) === n ? ' class="active" aria-pressed="true"' : ' aria-pressed="false"') + '>' + n + '</button>').join('') +
+      '</div></div>';
+  }
+
+  function cardMenuHtml(card) {
+    return '<div class="menu-title">' + esc(card.title || card.type || '卡片') + '</div>' +
+      (card.url ? '<button type="button" data-menu="open">打开链接</button>' : '') +
+      '<button type="button" data-menu="edit">编辑…</button>' +
+      sizeChips('cols', [1, 2, 4], Number(card.cols) || 1) +
+      sizeChips('rows', [1, 2], Number(card.rows) || 1) +
+      '<div class="menu-sep"></div>' +
+      '<button type="button" class="danger" data-menu="delete">删除</button>';
+  }
+
+  function itemMenuHtml(item) {
+    return '<div class="menu-title">' + esc(item.name || '应用') + '</div>' +
+      (item.url ? '<button type="button" data-menu="open">打开链接</button>' : '') +
+      '<button type="button" data-menu="edit">编辑链接…</button>' +
+      '<div class="menu-sep"></div>' +
+      '<button type="button" class="danger" data-menu="delete">删除</button>';
+  }
+
+  // target: { cardId, itemIndex }；itemIndex 为 -1 表示整张卡片
+  function openContextMenu(target, x, y) {
+    if (!el.contextMenu) return;
+    const card = findCard(target.cardId);
+    if (!card) return;
+    const item = target.itemIndex >= 0 ? (card.items || [])[target.itemIndex] : null;
+    if (target.itemIndex >= 0 && !item) return;
+    menuTarget = target;
+    el.contextMenu.innerHTML = item ? itemMenuHtml(item) : cardMenuHtml(card);
+    el.contextMenu.hidden = false;
+    // 桌面端贴着鼠标，靠边时往回收；≤600px 走底部抽屉样式，不需要定位
+    if (window.innerWidth > 600) {
+      const rect = el.contextMenu.getBoundingClientRect();
+      el.contextMenu.style.left = Math.max(8, Math.min(x, window.innerWidth - rect.width - 8)) + 'px';
+      el.contextMenu.style.top = Math.max(8, Math.min(y, window.innerHeight - rect.height - 8)) + 'px';
+    } else {
+      el.contextMenu.style.left = '';
+      el.contextMenu.style.top = '';
+    }
+    const first = el.contextMenu.querySelector('button');
+    if (first) first.focus({ preventScroll: true });
+    suppressClickUntil = Date.now() + 700;
+  }
+
+  function handleMenuAction(btn) {
+    if (!menuTarget) return;
+    const card = findCard(menuTarget.cardId);
+    if (!card) { closeContextMenu(); return; }
+    const itemIndex = menuTarget.itemIndex;
+    const action = btn.dataset.menu;
+
+    if (action === 'size') {
+      const field = btn.dataset.field === 'rows' ? 'rows' : 'cols';
+      card[field] = gridNumber(btn.dataset.value, 1);
+      saveData();
+      renderBoard();
+      closeContextMenu();
+      toast('已调整为 ' + gridNumber(card.cols, 1) + ' × ' + gridNumber(card.rows, 1) + ' 格');
+      return;
+    }
+
+    closeContextMenu();
+    if (action === 'open') {
+      openCard(itemIndex >= 0 ? (card.items[itemIndex] || {}).url : card.url);
+      return;
+    }
+    if (action === 'edit') {
+      if (itemIndex >= 0) openLinkDialog(card.id, itemIndex);
+      else openCardDialog(card.id);
+      return;
+    }
+    if (action === 'delete') {
+      if (itemIndex >= 0) {
+        const item = card.items[itemIndex] || {};
+        if (!window.confirm('确定删除「' + (item.name || '应用') + '」吗？')) return;
+        card.items.splice(itemIndex, 1);
+        saveData();
+        renderBoard();
+        toast('链接已删除');
+        return;
+      }
+      if (!window.confirm('确定删除「' + (card.title || card.type) + '」吗？')) return;
+      data.cards = data.cards.filter(c => c.id !== card.id);
+      saveData();
+      renderBoard();
+      toast('卡片已删除');
+    }
+  }
+
+  function toggleEditMode() {
+    ui.editMode = !ui.editMode;
+    saveUI();
+    renderBoard();
+    toast(ui.editMode ? '已进入编辑模式，可拖拽排序或修改卡片' : '已退出编辑模式');
   }
 
   function initEvents() {
@@ -1026,6 +1220,7 @@
     });
 
     el.board.addEventListener('click', event => {
+      if (Date.now() < suppressClickUntil) return;
       const opBtn = event.target.closest('[data-op]');
       const cardEl = event.target.closest('.card');
       if (!cardEl) return;
@@ -1059,6 +1254,66 @@
       openFromCard(card, event.target);
     });
 
+    // 长按计时器：手指抬起 / 移动超过 10px / 系统取消都算放弃
+    const cancelLongPress = () => {
+      clearTimeout(longPressTimer);
+      longPressTimer = null;
+      longPressPoint = null;
+    };
+
+    // 右键：卡片菜单；在文件夹的某个应用上右键则只针对那一个链接
+    el.board.addEventListener('contextmenu', event => {
+      const cardEl = event.target.closest('.card');
+      if (!cardEl) return;
+      event.preventDefault();
+      cancelLongPress();
+      const appEl = event.target.closest('[data-app-index]');
+      openContextMenu(
+        { cardId: cardEl.dataset.id, itemIndex: appEl ? Number(appEl.dataset.appIndex) : -1 },
+        event.clientX,
+        event.clientY
+      );
+    });
+
+    // 手机上没右键，靠长按 500ms 打开同一个菜单
+    el.board.addEventListener('pointerdown', event => {
+      if (event.pointerType === 'mouse') return;
+      const cardEl = event.target.closest('.card');
+      if (!cardEl) return;
+      const appEl = event.target.closest('[data-app-index]');
+      const target = { cardId: cardEl.dataset.id, itemIndex: appEl ? Number(appEl.dataset.appIndex) : -1 };
+      longPressPoint = { x: event.clientX, y: event.clientY };
+      clearTimeout(longPressTimer);
+      longPressTimer = setTimeout(() => {
+        longPressTimer = null;
+        if (!longPressPoint) return;
+        openContextMenu(target, longPressPoint.x, longPressPoint.y);
+        if (navigator.vibrate) navigator.vibrate(12);
+      }, 500);
+    });
+    el.board.addEventListener('pointerup', cancelLongPress);
+    el.board.addEventListener('pointercancel', cancelLongPress);
+    el.board.addEventListener('pointerleave', cancelLongPress);
+    el.board.addEventListener('pointermove', event => {
+      if (!longPressPoint) return;
+      if (Math.abs(event.clientX - longPressPoint.x) > 10 || Math.abs(event.clientY - longPressPoint.y) > 10) cancelLongPress();
+    });
+
+    el.contextMenu.addEventListener('click', event => {
+      const btn = event.target.closest('[data-menu]');
+      if (btn) handleMenuAction(btn);
+    });
+
+    // 点空白、滚动、转屏都收起菜单，收起时吞掉紧接着的那一次点击
+    document.addEventListener('pointerdown', event => {
+      if (el.contextMenu.hidden) return;
+      if (event.target.closest('#contextMenu')) return;
+      closeContextMenu();
+      suppressClickUntil = Date.now() + 300;
+    }, true);
+    window.addEventListener('resize', closeContextMenu);
+    window.addEventListener('scroll', closeContextMenu, true);
+
     el.board.addEventListener('dragstart', event => {
       if (!ui.editMode) return;
       const cardEl = event.target.closest('.card');
@@ -1091,56 +1346,53 @@
     document.getElementById('settingsBtn').addEventListener('click', openSettings);
     document.getElementById('avatarBtn').addEventListener('click', openSettings);
     document.getElementById('dockCheck').addEventListener('click', openSettings);
-    document.getElementById('dockApps').addEventListener('click', () => {
-      ui.editMode = !ui.editMode;
-      saveUI();
-      renderBoard();
-      toast(ui.editMode ? '已进入编辑模式，可拖拽排序或修改卡片' : '已退出编辑模式');
-    });
+    document.getElementById('dockApps').addEventListener('click', toggleEditMode);
     document.getElementById('dockAdd').addEventListener('click', () => openCardDialog());
     document.getElementById('dockBottomAdd').addEventListener('click', () => openCardDialog());
-    el.editToggle.addEventListener('click', () => {
-      ui.editMode = !ui.editMode;
-      saveUI();
-      renderBoard();
-      toast(ui.editMode ? '已进入编辑模式，可拖拽排序或修改卡片' : '已退出编辑模式');
-    });
+    el.editToggle.addEventListener('click', toggleEditMode);
 
     el.importFile.addEventListener('change', () => {
       const file = el.importFile.files && el.importFile.files[0];
       if (!file) { el.importFile.value = ''; return; }
       const pushToApi = pendingImportPush;
+      const finishImport = () => {
+        el.importFile.value = '';
+        pendingImportPush = false;
+      };
       const reader = new FileReader();
       reader.onload = async () => {
+        let parsed;
         try {
-          const parsed = normalize(JSON.parse(String(reader.result)));
-          if (pushToApi && !api.authed) { toast('请先登录 D1', true); return; }
-          const message = pushToApi
-            ? '导入会替换本地缓存，并立即覆盖 D1 中的全部数据，确定继续吗？'
-            : '导入只会替换本浏览器的本地缓存，不会覆盖 D1。确定继续吗？';
-          if (!window.confirm(message)) return;
-          clearTimeout(apiTimer);
-          apiTimer = null;
-          data = parsed;
-          saveData({ skipApi: true });
-          renderAll();
-          if (pushToApi) {
-            const ok = await saveToApi(false);
-            if (ok) toast('已导入并覆盖 D1');
-          } else {
-            toast('已导入数据（仅本地，未同步 D1）');
-          }
-        } catch (err) {
+          parsed = normalize(JSON.parse(String(reader.result)));
+        } catch (_) {
           toast('导入失败：JSON 格式不正确', true);
-        } finally {
-          el.importFile.value = '';
-          pendingImportPush = false;
+          finishImport();
+          return;
         }
+        if (pushToApi && !api.authed) { toast('请先登录 D1', true); finishImport(); return; }
+        const message = pushToApi
+          ? '导入会替换本地缓存，并立即覆盖 D1 中的全部数据，确定继续吗？'
+          : '导入只会替换本浏览器的本地缓存，不会覆盖 D1。确定继续吗？';
+        if (!window.confirm(message)) { finishImport(); return; }
+        clearTimeout(apiTimer);
+        apiTimer = null;
+        data = parsed;
+        // 备份文件里的 updatedAt 是导出那一刻的版本，留着会让整包保存被当成旧数据拒掉
+        delete data.updatedAt;
+        saveData({ skipApi: true });
+        renderAll();
+        if (pushToApi) {
+          // 用户已经确认覆盖，这是明确的整包写入，不再做版本比对
+          const ok = await saveToApi(false);
+          toast(ok ? '已导入并覆盖 D1' : '已导入本地，覆盖 D1 失败：' + summarizeError(api.lastError), !ok);
+        } else {
+          toast('已导入数据（仅本地，未同步 D1）');
+        }
+        finishImport();
       };
       reader.onerror = () => {
         toast('导入失败：无法读取文件', true);
-        el.importFile.value = '';
-        pendingImportPush = false;
+        finishImport();
       };
       reader.readAsText(file);
     });
@@ -1154,6 +1406,7 @@
     });
 
     document.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && !el.contextMenu.hidden) { closeContextMenu(); return; }
       if (event.key === 'Escape' && !el.modalRoot.hidden) closeModal();
       if (event.key === '/' && el.modalRoot.hidden && document.activeElement !== el.searchInput) {
         event.preventDefault();
@@ -1170,14 +1423,12 @@
     initEvents();
     updateClock();
     setInterval(updateClock, 30000);
-    // 不信任本地登录态：有 API 地址就静默校验一次，只有拉取成功才置为已登录
-    if (api.baseUrl) {
+    // 只认 Bearer token：没有 token 就不发注定 401 的请求，界面老老实实显示未登录
+    if (api.baseUrl && api.token) {
       loadFromApi(false).then(ok => {
-        if (ok) {
-          api.authed = true;
-          saveApi();
-          updateApiStatus();
-        }
+        api.authed = Boolean(ok && api.token);
+        saveApi();
+        updateApiStatus();
       });
     }
   }
