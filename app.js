@@ -1480,12 +1480,16 @@
       blocks.push('<p>' + inline(paragraph.join(' ')).replace(/\n/g, '<br>') + '</p>');
       paragraph = [];
     };
+    let listContinued = false;
+    // 列表项之间隔了正文：把正文并进上一项，保证同一个 ol 连续编号
     const flushList = () => {
       if (!listItems.length) return;
       const tag = listType === 'ol' ? 'ol' : 'ul';
-      blocks.push('<' + tag + '>' + listItems.map(item => '<li>' + inline(item) + '</li>').join('') + '</' + tag + '>');
+      const cls = listContinued ? ' class="reader-continued"' : '';
+      blocks.push('<' + tag + cls + '>' + listItems.map(item => '<li>' + inline(item) + '</li>').join('') + '</' + tag + '>');
       listItems = [];
       listType = '';
+      listContinued = false;
     };
     const flushAll = () => { flushParagraph(); flushList(); };
 
@@ -1544,7 +1548,12 @@
       }
 
       const trimmed = line.trim();
-      if (!trimmed) { flushAll(); continue; }
+      // 空行先收段落，但有序列表先留着：紧跟着的正文会并进上一项
+      if (!trimmed) {
+        if (!(listType === 'ol' && listItems.length)) flushParagraph();
+        if (!(listType === 'ol' && listItems.length)) flushList();
+        continue;
+      }
       if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) { flushAll(); blocks.push('<hr>'); continue; }
 
       const heading = trimmed.match(/^(#{1,6})\s+(.*)$/);
@@ -1554,23 +1563,29 @@
         blocks.push('<h' + level + '>' + inline(esc(heading[2])) + '</h' + level + '>');
         continue;
       }
-      const ordered = trimmed.match(/^\d+[.)]\s+(.*)$/);
+      const ordered = trimmed.match(/^(\d+)[.)]\s+(.*)$/);
       const bullet = trimmed.match(/^[-*+]\s+(.*)$/);
       if (ordered || bullet) {
-        flushParagraph();
         const type = ordered ? 'ol' : 'ul';
         if (listItems.length && listType !== type) flushList();
         listType = type;
-        listItems.push(esc((ordered || bullet)[1]));
+        listItems.push(esc((ordered || bullet)[ordered ? 2 : 1]));
         continue;
       }
-      flushList();
+      // 列表项之间隔了正文：正文并进上一项，编号继续；但引用另起一块
       const quote = trimmed.match(/^>\s?(.*)$/);
       if (quote) {
+        flushList();
         flushParagraph();
         blocks.push('<blockquote>' + inline(esc(quote[1])) + '</blockquote>');
         continue;
       }
+      if (listType === 'ol' && listItems.length) {
+        listContinued = true;
+        listItems[listItems.length - 1] += '\n\n' + esc(trimmed);
+        continue;
+      }
+      if (listType) flushList();
       paragraph.push(esc(line));
     }
     flushAll();

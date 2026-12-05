@@ -544,6 +544,7 @@ body.style-dusk .wallpaper {
 .reader a { color: #3563d6; text-decoration: underline; text-underline-offset: 2px; }
 .reader ul, .reader ol { margin: 0 0 12px; padding-left: 22px; }
 .reader li { margin-bottom: 4px; }
+.reader ol.reader-loose li + li { margin-top: 16px; }
 .reader blockquote {
   margin: 0 0 12px;
   padding: 6px 0 6px 14px;
