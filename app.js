@@ -36,6 +36,9 @@
   let ui = loadUI();
   let api = loadApi();
   let dataDirty = loadDirty();
+  // 首屏等 D1 结果：没有本地缓存时不先刷一版演示数据，避免「演示 → D1」跳变
+  let boardPending = false;
+  let pendingGuard = null;
   let pendingImportPush = false;
   let apiTimer = null;
   let toastTimer = null;
@@ -482,6 +485,12 @@
   }
 
   function renderCategories() {
+    // 还在等 D1：分类也先空着，别先刷一版演示分类
+    if (boardPending) {
+      el.categoryNav.innerHTML = '';
+      if (el.mobileCategory) el.mobileCategory.innerHTML = '';
+      return;
+    }
     // 分类可能在导入或删除后消失：回落到「主页」，否则桌面一片空白、手机下拉却显示另一个分类
     if (!data.categories.some(c => c.id === ui.activeCategory)) {
       ui.activeCategory = data.categories.some(c => c.id === 'home') ? 'home' : data.categories[0].id;
@@ -586,7 +595,29 @@
     return name + (actionable ? '，按回车打开' : '');
   }
 
+  // 等 D1 时占位：用同样的网格排几块半透明块，比「空板」和「假数据」都诚实
+  function boardSkeleton() {
+    return [
+      '<div class="card card--skeleton" style="--cols:4;--rows:2"></div>',
+      '<div class="card card--skeleton" style="--cols:2;--rows:2"></div>',
+      '<div class="card card--skeleton" style="--cols:2;--rows:2"></div>',
+      '<div class="card card--skeleton" style="--cols:2;--rows:1"></div>',
+      '<div class="card card--skeleton" style="--cols:2;--rows:1"></div>',
+      '<div class="card card--skeleton" style="--cols:1;--rows:1"></div>',
+      '<div class="card card--skeleton" style="--cols:1;--rows:1"></div>',
+      '<div class="card card--skeleton" style="--cols:1;--rows:1"></div>',
+      '<div class="card card--skeleton" style="--cols:1;--rows:1"></div>'
+    ].join('');
+  }
+
   function renderBoard() {
+    document.body.classList.toggle('edit-mode', ui.editMode);
+    el.editToggle.classList.toggle('active', ui.editMode);
+    if (boardPending) {
+      el.board.innerHTML = boardSkeleton();
+      updateClock();
+      return;
+    }
     const cards = data.cards.filter(c => c.category === ui.activeCategory);
     el.board.innerHTML = cards.map(card => {
       const classes = ['card', 'card--' + card.type, card.style || ''].filter(Boolean).join(' ');
@@ -596,8 +627,6 @@
         (ui.editMode ? ' draggable="true"' : '') + '>' +
         cardOps(card) + cardInner(card) + '</div>';
     }).join('');
-    document.body.classList.toggle('edit-mode', ui.editMode);
-    el.editToggle.classList.toggle('active', ui.editMode);
     updateClock();
   }
 
@@ -1404,19 +1433,34 @@
   }
 
   function init() {
+    // 本地没有缓存、但可能已登录：先别渲染演示数据，等拉取结果（最多 8 秒）
+    boardPending = Boolean(api.baseUrl) && !dataDirty && !storageGet(DATA_KEY);
     renderAll();
     initEvents();
     updateClock();
     setInterval(updateClock, 30000);
     // 会话在 HttpOnly Cookie 里，浏览器会一直带着：
-    // 打开页面就先静默拉一次，成功就是最新 D1 数据，401 则老老实实显示本地缓存或演示数据。
+    // 打开页面就先静默拉一次，成功就是最新 D1 数据，401 则老老实实显示演示数据。
     // 本地有未同步改动时跳过自动拉取，别在页面加载时弹确认框把它盖掉。
     if (api.baseUrl && !dataDirty) {
+      const settle = () => {
+        clearTimeout(pendingGuard);
+        pendingGuard = null;
+        boardPending = false;
+      };
+      // 网络卡住也不能一直空着：超时就回到本地缓存或演示数据
+      pendingGuard = setTimeout(() => {
+        if (!boardPending) return;
+        settle();
+        renderAll();
+      }, 8000);
       loadFromApi(false).then(ok => {
+        settle();
         api.authed = Boolean(ok);
         if (!ok && !storageGet(DATA_KEY)) {
           api.lastError = '未登录：当前显示的是演示数据，登录后会自动从 D1 加载';
         }
+        renderAll();
         saveApi();
         updateApiStatus();
       });

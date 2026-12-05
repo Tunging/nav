@@ -310,6 +310,15 @@ body.style-dusk .wallpaper {
 }
 .card.dragging { opacity: .45; }
 
+/* 等 D1 结果时的占位块：不抢手、不可点 */
+.card--skeleton {
+  background: rgba(255, 255, 255, .08);
+  border-color: rgba(255, 255, 255, .12);
+  box-shadow: none;
+  cursor: default;
+  pointer-events: none;
+}
+
 .card--link {
   background: transparent;
   border-color: transparent;
