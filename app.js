@@ -67,6 +67,7 @@
   let widgets = loadWidgets();
   let widgetGeo = loadGeo();
   let widgetTimer = null;
+  let firstWidgetRefresh = true;
   const widgetBusy = { weather: false, hot: false, quote: false };
 
   function loadWidgets() {
@@ -177,10 +178,10 @@
     }
   }
 
-  async function ensureQuote() {
+  async function ensureQuote(force) {
     if (widgetBusy.quote) return;
     const cached = widgets.quote;
-    if (cached && cached.data && Date.now() - cached.ts < WIDGET_TTL.quote) return;
+    if (!force && cached && cached.data && Date.now() - cached.ts < WIDGET_TTL.quote) return;
     widgetBusy.quote = true;
     try {
       const payload = await fetchJson('https://v1.hitokoto.cn/?encode=json&c=k');
@@ -242,7 +243,9 @@
     const types = new Set(data.cards.filter(c => c.category === ui.activeCategory).map(c => c.type));
     if (types.has('weather')) ensureWeather();
     if (types.has('hot')) ensureHot();
-    if (types.has('quote')) ensureQuote();
+    // 一言每次打开页面都换一条：缓存只用来让首屏先有内容
+    if (types.has('quote')) ensureQuote(firstWidgetRefresh);
+    firstWidgetRefresh = false;
   }
 
   function storageGet(key) {
