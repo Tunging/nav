@@ -870,7 +870,8 @@
   function articleTitle(card) {
     const title = String(card.title || '').trim();
     if (title) return title;
-    const first = String(card.content || '').split('\n').map(s => s.trim()).filter(Boolean)[0];
+    const first = String(card.content || '').split('\n').map(s => s.trim()).filter(Boolean)[0]
+      .replace(/^#{1,6}\s+/, '').replace(/^[>\-*+]\s+/, '').replace(/[*_`~]/g, '');
     return first || '未命名文章';
   }
 
@@ -1277,10 +1278,10 @@
       '<textarea name="items">' + esc(itemsText) + '</textarea>' +
       '<span class="field-error" data-error="items" hidden></span>' +
       '<p class="hint">格式：[{"name":"名称","url":"https://...","mark":"字","color":"#5b7cfa"}]；name 与 url 必填。</p></div>' +
-      '<div class="field full" data-article-field><label>文章正文（换行分段，网格里只显示标题一行）</label>' +
-      '<textarea name="content" rows="8" placeholder="把想存的文章贴进来">' + esc(card && card.content ? card.content : '') + '</textarea>' +
+      '<div class="field full" data-article-field><label>文章正文（支持 Markdown，网格里只显示标题一行）</label>' +
+      '<textarea name="content" rows="8" placeholder="# 标题&#10;&#10;**粗体**、*斜体*、[链接](https://...)、- 列表、``` 代码块 ```">' + esc(card && card.content ? card.content : '') + '</textarea>' +
       '<span class="field-error" data-error="content" hidden></span>' +
-      '<p class="hint">标题留空时，自动取正文第一行；「网址」可选，填了会在阅读页显示「打开原文」。</p></div>' +
+      '<p class="hint">支持标题、粗斜体、行内代码与代码块、链接、图片、列表、引用、分隔线；标题留空时自动取正文第一行。</p></div>' +
       '</div><div class="actions"><button type="submit" class="btn btn-primary">保存卡片</button><button type="button" class="btn" data-close>取消</button></div></form>'
     );
 
@@ -1437,10 +1438,110 @@
   }
 
   // 文章卡片：网格里只露一行，点开是完整的阅读视图
+  // 轻量 Markdown：先把整篇转义成纯文本，再生成标签。
+  // 支持标题、粗斜体、行内代码、代码块、链接、图片、列表、引用、分隔线、换行。
+  function renderMarkdown(source) {
+    const lines = String(source || '').replace(/\r\n?/g, '\n').split('\n');
+    const blocks = [];
+    let paragraph = [];
+    let listType = '';
+    let listItems = [];
+    let inCode = false;
+    let codeLines = [];
+
+    const inline = text => {
+      const code = [];
+      // 行内代码先抽出来占位，避免里面的 * _ [ 被后面的规则误伤
+      let out = text.replace(/`([^`\n]+)`/g, (_, body) => {
+        code.push('<code>' + body + '</code>');
+        return '\u0000' + (code.length - 1) + '\u0000';
+      });
+      out = out
+        .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) => {
+          const safe = safeUrl(url);
+          return safe ? '<img src="' + esc(safe) + '" alt="' + alt + '" loading="lazy">' : alt;
+        })
+        .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
+          const safe = safeUrl(url);
+          return safe
+            ? '<a href="' + esc(safe) + '" target="_blank" rel="noopener noreferrer">' + label + '</a>'
+            : label;
+        })
+        .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+        .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+        .replace(/__([^_\n]+)__/g, '<strong>$1</strong>')
+        .replace(/(^|[^_])_([^_\n]+)_/g, '$1<em>$2</em>')
+        .replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+      return out.replace(/\u0000(\d+)\u0000/g, (_, i) => code[Number(i)]);
+    };
+
+    const flushParagraph = () => {
+      if (!paragraph.length) return;
+      blocks.push('<p>' + inline(paragraph.join(' ')).replace(/\n/g, '<br>') + '</p>');
+      paragraph = [];
+    };
+    const flushList = () => {
+      if (!listItems.length) return;
+      const tag = listType === 'ol' ? 'ol' : 'ul';
+      blocks.push('<' + tag + '>' + listItems.map(item => '<li>' + inline(item) + '</li>').join('') + '</' + tag + '>');
+      listItems = [];
+      listType = '';
+    };
+    const flushAll = () => { flushParagraph(); flushList(); };
+
+    for (const line of lines) {
+      if (/^\s*```/.test(line)) {
+        if (inCode) {
+          blocks.push('<pre><code>' + codeLines.join('\n') + '</code></pre>');
+          codeLines = [];
+          inCode = false;
+        } else {
+          flushAll();
+          inCode = true;
+        }
+        continue;
+      }
+      if (inCode) { codeLines.push(esc(line)); continue; }
+
+      const trimmed = line.trim();
+      if (!trimmed) { flushAll(); continue; }
+      if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) { flushAll(); blocks.push('<hr>'); continue; }
+
+      const heading = trimmed.match(/^(#{1,6})\s+(.*)$/);
+      if (heading) {
+        flushAll();
+        const level = Math.min(heading[1].length, 4);
+        blocks.push('<h' + level + '>' + inline(esc(heading[2])) + '</h' + level + '>');
+        continue;
+      }
+      const ordered = trimmed.match(/^\d+[.)]\s+(.*)$/);
+      const bullet = trimmed.match(/^[-*+]\s+(.*)$/);
+      if (ordered || bullet) {
+        flushParagraph();
+        const type = ordered ? 'ol' : 'ul';
+        if (listItems.length && listType !== type) flushList();
+        listType = type;
+        listItems.push(esc((ordered || bullet)[1]));
+        continue;
+      }
+      flushList();
+      const quote = trimmed.match(/^>\s?(.*)$/);
+      if (quote) {
+        flushParagraph();
+        blocks.push('<blockquote>' + inline(esc(quote[1])) + '</blockquote>');
+        continue;
+      }
+      paragraph.push(esc(line));
+    }
+    flushAll();
+    if (inCode && codeLines.length) blocks.push('<pre><code>' + codeLines.join('\n') + '</code></pre>');
+    return blocks.join('');
+  }
+
   function openArticle(card) {
-    const paragraphs = String(card.content || '').split(/\n+/).map(s => s.trim()).filter(Boolean);
-    const body = paragraphs.length
-      ? paragraphs.map(p => '<p>' + esc(p) + '</p>').join('')
+    // 所有用户输入先转义，再由 Markdown 解析器生成受支持的标签
+    const body = String(card.content || '').trim()
+      ? renderMarkdown(String(card.content))
       : '<p class="reader-empty">这篇文章还没有正文，右键卡片选「编辑」补上。</p>';
     showModal(
       '<div class="modal-head"><div><h2>' + esc(articleTitle(card)) + '</h2>' +
