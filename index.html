@@ -6,8 +6,8 @@
   <meta name="theme-color" content="#2f4a35">
   <meta name="description" content="以 Cloudflare D1 为数据源的个性化新标签页导航站">
   <title>WeTab 新标签页</title>
-  <link rel="icon" href="assets/favicon.png">
-  <link rel="stylesheet" href="styles.css?v=20261203b2">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232f4a35'/%3E%3Ctext x='32' y='44' text-anchor='middle' font-size='38'%3E🧭%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css?v=20261203c1">
 </head>
 <body>
   <div class="wallpaper"></div>
@@ -16,22 +16,22 @@
   <div class="app">
     <aside class="dock" aria-label="侧边工具栏">
       <button class="dock-item active" data-nav="home" title="主页" aria-label="回到主页">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 11.5 12 4l8.5 7.5"/><path d="M5.8 10.5V20h12.4v-9.5"/></svg>
+        <span class="ico" aria-hidden="true">⌂</span>
       </button>
       <button class="dock-item" id="dockAdd" title="添加网址" aria-label="添加网址">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>
+        <span class="ico" aria-hidden="true">＋</span>
       </button>
       <button class="dock-item" id="dockApps" title="编辑模式" aria-label="切换编辑模式">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="6" height="6" rx="1.5"/><rect x="14" y="4" width="6" height="6" rx="1.5"/><rect x="4" y="14" width="6" height="6" rx="1.5"/><rect x="14" y="14" width="6" height="6" rx="1.5"/></svg>
+        <span class="ico" aria-hidden="true">▦</span>
       </button>
       <div class="dock-spacer"></div>
       <button class="dock-item dock-plus" id="dockBottomAdd" title="添加网址" aria-label="添加网址">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 8.5v7M8.5 12h7"/></svg>
+        <span class="ico" aria-hidden="true">＋</span>
       </button>
     </aside>
 
     <button class="gear" id="settingsBtn" title="设置与同步" aria-label="设置与同步">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.6a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8Z"/><path d="M19.4 13.5a1.6 1.6 0 0 0 .3 1.8l.1.1-2.2 2.2-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5v.2h-3.1v-.2a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1-2.2-2.2.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H4.9v-3.1h.2a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1 2.2-2.2.1.1a1.6 1.6 0 0 0 1.8.3 1.6 1.6 0 0 0 1-1.5V4.9h3.1v.2a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1 2.2 2.2-.1.1a1.6 1.6 0 0 0-.3 1.8 1.6 1.6 0 0 0 1.5 1h.2v3.1h-.2a1.6 1.6 0 0 0-1.5 1Z"/></svg>
+      <span class="ico" aria-hidden="true">⚙</span>
     </button>
 
     <nav class="category-nav" id="categoryNav" aria-label="分类导航"></nav>
@@ -39,11 +39,11 @@
     <form class="search" id="searchForm" autocomplete="off">
       <button type="button" class="engine-btn" id="engineBtn" title="切换搜索引擎">
         <span class="engine-mark" id="engineMark">百</span>
-        <svg viewBox="0 0 12 12" aria-hidden="true"><path d="m3.2 4.8 2.8 2.7 2.8-2.7"/></svg>
+        <span class="ico ico-sm" aria-hidden="true">⌄</span>
       </button>
       <input type="search" id="searchInput" placeholder="输入搜索内容" aria-label="搜索内容">
       <button type="submit" class="search-go" title="搜索">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m15.5 15.5 4.2 4.2"/></svg>
+        <span class="ico" aria-hidden="true">⌕</span>
       </button>
     </form>
     <div class="engine-menu" id="engineMenu" hidden></div>
@@ -55,7 +55,7 @@
     </div>
 
     <button class="edit-fab" id="editToggle" title="编辑模式">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 20 4.2-.9L19.4 7.9a2 2 0 0 0 0-2.8l-.5-.5a2 2 0 0 0-2.8 0L4.9 15.8 4 20Z"/><path d="m14.8 6.6 2.6 2.6"/></svg>
+      <span class="ico" aria-hidden="true">✎</span>
     </button>
 
     <nav class="tabbar" id="tabbar" aria-label="分类"></nav>
@@ -68,6 +68,6 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <input type="file" id="importFile" accept="application/json,.json" hidden>
 
-  <script src="app.js?v=20261203b2" defer></script>
+  <script src="app.js?v=20261203c1" defer></script>
 </body>
 </html>

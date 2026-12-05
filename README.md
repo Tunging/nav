@@ -11,7 +11,7 @@
 ├── index.html              # 静态站入口
 ├── app.js                  # 前端逻辑（设置页可修改 Worker API 地址）
 ├── styles.css              # 样式
-├── assets/                 # 图片资源
+├── styles.css              # 样式（纯 CSS 渐变，无图片资源）
 ├── worker/
 │   ├── index.js            # Worker 入口：API 路由、登录与会话
 │   └── schema.sql          # 最新建表语句（含 IF NOT EXISTS）

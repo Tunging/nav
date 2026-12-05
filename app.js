@@ -729,13 +729,20 @@
     el.modalRoot.innerHTML = '';
   }
 
+  // 壁纸配色表：新增风格只加一行数据，样式由 CSS 变量消费
+  const WALLPAPERS = {
+    hill: ['radial-gradient(ellipse 70% 55% at 18% 12%, rgba(255,214,165,.95), transparent 70%)', 'radial-gradient(ellipse 90% 70% at 80% 100%, rgba(46,96,62,.95), transparent 72%)', '#8fb9c9 0%, #c6d6c2 38%, #3e6b48 100%'],
+    aurora: ['radial-gradient(circle at 18% 18%, #5d8cff, transparent 42%)', 'radial-gradient(circle at 82% 30%, #ff8ab5, transparent 38%)', '#16244a, #3a2b62 52%, #0f3d43'],
+    dusk: ['radial-gradient(circle at 70% 22%, #ffcf8a, transparent 35%)', '', '#3d2a52 0%, #8d4c63 46%, #d98564 100%']
+  };
+
   function renderWallpaper() {
     const { style, blur, dim } = data.wallpaper;
-    document.body.classList.remove('style-aurora', 'style-dusk');
-    if (style === 'aurora') document.body.classList.add('style-aurora');
-    if (style === 'dusk') document.body.classList.add('style-dusk');
-    document.documentElement.style.setProperty('--wallpaper-blur', Number(blur || 0) + 'px');
-    document.documentElement.style.setProperty('--wallpaper-dim', Number(dim || 0));
+    const [g1, g2, g3] = WALLPAPERS[style] || WALLPAPERS.hill;
+    const root = document.documentElement.style;
+    root.setProperty('--wallpaper-bg', [g1, g2, 'linear-gradient(165deg, ' + g3 + ')'].filter(Boolean).join(', '));
+    root.setProperty('--wallpaper-blur', Number(blur || 0) + 'px');
+    root.setProperty('--wallpaper-dim', Number(dim || 0));
   }
 
   function renderEngine() {
