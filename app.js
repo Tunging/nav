@@ -29,7 +29,8 @@
     importFile: document.getElementById('importFile'),
     editToggle: document.getElementById('editToggle'),
     mobileCategory: document.getElementById('mobileCategory'),
-    contextMenu: document.getElementById('contextMenu')
+    contextMenu: document.getElementById('contextMenu'),
+    syncBadge: document.getElementById('syncBadge')
   };
 
   let data = loadData();
@@ -39,6 +40,10 @@
   // 首屏等 D1 结果：没有本地缓存时不先刷一版演示数据，避免「演示 → D1」跳变
   let boardPending = false;
   let pendingGuard = null;
+  // 未登录时只在第一次保存失败时提醒一次，不要每改一下就弹
+  let offlineNotified = false;
+  // 当前弹的是不是「带动作」的提示（这种提示不能被普通提示覆盖）
+  let toastHasAction = false;
   let pendingImportPush = false;
   let apiTimer = null;
   let toastTimer = null;
@@ -97,6 +102,18 @@
     } catch (_) {
       return null;
     }
+  }
+
+  // 热搜一行：标题后面可直接跟网址，空格 / | / 全角｜ / Tab 都行；没写网址就拿标题去百度搜
+  function splitHotLine(text) {
+    const line = String(text || '').trim();
+    const explicit = line.match(/^(.*?)\s*[|｜\t]\s*(.*)$/);
+    if (explicit) return { title: explicit[1].trim() || '热搜', url: explicit[2].trim() };
+    const tail = line.match(/^(.*\S)\s+(\S+)$/);
+    if (tail && (safeUrl(tail[2]) || /^[\w-]+(\.[\w-]+)+(:\d+)?(\/\S*)?$/.test(tail[2]))) {
+      return { title: tail[1].trim(), url: tail[2].trim() };
+    }
+    return { title: line, url: '' };
   }
 
   function isPlainObject(value) {
@@ -338,7 +355,17 @@
     const opts = options || {};
     storageSet(DATA_KEY, JSON.stringify(data));
     if (opts.markDirty !== false) markDirty(true);
-    if (!opts.skipApi && api.baseUrl && api.authed) scheduleApiSave();
+    if (opts.skipApi || !api.baseUrl) return;
+    if (!api.authed) {
+      // 未登录时改动只落在本地：说一次，否则用户以为存上了
+      if (!offlineNotified) {
+        offlineNotified = true;
+        toast('未登录，改动只保存在本地', { action: { label: '去登录', onClick: openSettings } });
+      }
+      updateSyncBadge();
+      return;
+    }
+    scheduleApiSave();
   }
 
   function saveUI() {
@@ -392,6 +419,7 @@
       storageSet(DATA_KEY, JSON.stringify(data));
       markDirty(false);
       api.lastError = '';
+      offlineNotified = false;
       saveApi();
       renderAll();
       updateApiStatus();
@@ -422,10 +450,10 @@
         storageSet(DATA_KEY, JSON.stringify(data));
       }
       api.lastError = '';
+      offlineNotified = false;
       markDirty(false);
       saveApi();
       updateApiStatus();
-      if (auto) toast('已自动保存到 D1');
       return true;
     } catch (err) {
       // 网络失败摘要进入状态栏；自动保存失败相同错误时不重复弹 toast
@@ -434,8 +462,14 @@
       api.lastError = err.message;
       saveApi();
       updateApiStatus();
-      // 覆盖被拒不是坏事：数据都还在，只是要先拉取，所以按普通提示弹
-      if (!repeated) toast(conflict ? err.message : summarizeError(err), !conflict);
+      // 覆盖被拒不是坏事：数据都还在，给一个能直接点的出口
+      if (!repeated) {
+        if (conflict) {
+          toast(err.message, { action: { label: '立即拉取', onClick: () => { loadFromApi(true); } } });
+        } else {
+          toast(summarizeError(err), true);
+        }
+      }
       return false;
     }
   }
@@ -445,11 +479,39 @@
     apiTimer = setTimeout(() => { saveToApi(true); }, 800);
   }
 
-  function toast(message, error) {
+  // 带「动作按钮」的提示：删除撤销、同步冲突、未登录都有出口
+  function toast(message, options) {
+    const opts = typeof options === 'boolean' ? { error: options } : (options || {});
+    // 带动作的提示（未登录 / 冲突 / 删除撤销）不能被普通提示顶掉
+    if (!opts.action && toastHasAction) return;
+    toastHasAction = Boolean(opts.action);
     clearTimeout(toastTimer);
-    el.toast.textContent = message;
-    el.toast.className = 'toast show' + (error ? ' error' : '');
-    toastTimer = setTimeout(() => { el.toast.className = 'toast'; }, 2800);
+    const aboveMenu = el.contextMenu && !el.contextMenu.hidden;
+    el.toast.className = 'toast show' + (opts.error ? ' error' : '') + (aboveMenu ? ' above-menu' : '');
+    el.toast.textContent = '';
+    const text = document.createElement('span');
+    text.textContent = message;
+    el.toast.appendChild(text);
+    if (opts.action) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'toast-action';
+      btn.textContent = opts.action.label;
+      btn.addEventListener('click', () => {
+        hideToast();
+        opts.action.onClick();
+      });
+      el.toast.appendChild(btn);
+    }
+    toastTimer = setTimeout(hideToast, opts.duration || (opts.action ? 6000 : 2800));
+  }
+
+  function hideToast() {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+    toastHasAction = false;
+    el.toast.className = 'toast';
+    el.toast.textContent = '';
   }
 
   function showModal(html, mount) {
@@ -533,6 +595,11 @@
       '<button type="button" data-op="edit" title="编辑">✎</button>' +
       '<button type="button" data-op="delete" title="删除">×</button>' +
       '</div>';
+  }
+
+  // 每张卡片右上角的「⋯」：右键不容易被发现，点这里能打开同一份菜单
+  function cardMoreButton() {
+    return '<button type="button" class="card-more" data-more aria-label="更多操作" title="更多操作">⋯</button>';
   }
 
   function cardInner(card) {
@@ -619,13 +686,22 @@
       return;
     }
     const cards = data.cards.filter(c => c.category === ui.activeCategory);
+    if (!cards.length) {
+      // 空分类不是「加载失败」：说清楚，并直接给一个添加入口
+      const name = (data.categories.find(c => c.id === ui.activeCategory) || {}).name || '这个分类';
+      el.board.innerHTML = '<div class="board-empty"><p>' +
+        (data.cards.length ? '「' + esc(name) + '」还没有卡片' : '这里还是空的') +
+        '</p><button type="button" class="btn btn-primary" data-empty-add>添加卡片</button></div>';
+      updateClock();
+      return;
+    }
     el.board.innerHTML = cards.map(card => {
       const classes = ['card', 'card--' + card.type, card.style || ''].filter(Boolean).join(' ');
       return '<div class="' + esc(classes) + '" data-id="' + esc(card.id) + '" data-cols="' + Number(card.cols || 1) + '" data-rows="' + Number(card.rows || 1) + '"' +
         ' tabindex="0" role="button" aria-label="' + esc(cardLabel(card)) + '"' +
         ' style="--cols:' + Number(card.cols || 1) + ';--rows:' + Number(card.rows || 1) + '"' +
         (ui.editMode ? ' draggable="true"' : '') + '>' +
-        cardOps(card) + cardInner(card) + '</div>';
+        cardOps(card) + cardMoreButton() + cardInner(card) + '</div>';
     }).join('');
     updateClock();
   }
@@ -650,12 +726,37 @@
 
   function updateApiStatus() {
     const node = document.getElementById('apiStatus');
-    if (!node) return;
-    // 网络错误不再被过滤，给出可读摘要
-    const error = api.lastError ? summarizeError(api.lastError) : '';
-    node.textContent = 'API：' + (api.baseUrl || '未配置') + ' · 状态：' + (api.authed ? '已登录' : '未登录') +
-      (error ? '\n最近错误：' + error : '');
-    node.className = 'status' + (error ? ' error' : (api.authed ? ' ok' : ''));
+    if (node) {
+      // 网络错误不再被过滤，给出可读摘要
+      const error = api.lastError ? summarizeError(api.lastError) : '';
+      node.textContent = 'API：' + (api.baseUrl || '未配置') + ' · 状态：' + (api.authed ? '已登录' : '未登录') +
+        (error ? '\n最近错误：' + error : '');
+      node.className = 'status' + (error ? ' error' : (api.authed ? ' ok' : ''));
+    }
+    updateSyncBadge();
+  }
+
+  // 页面右上角常驻角标：不用点开设置就知道「这是不是我的数据、存上了没有」
+  function syncState() {
+    if (!api.authed) return storageGet(DATA_KEY) ? 'signed-out' : 'demo';
+    return api.lastError ? 'error' : 'ok';
+  }
+
+  function updateSyncBadge() {
+    const badge = el.syncBadge;
+    if (!badge) return;
+    const state = syncState();
+    const labels = { ok: '已同步', 'signed-out': '未登录', demo: '演示数据', error: '同步失败' };
+    const titles = {
+      ok: '数据已同步到 D1，点击打开设置',
+      'signed-out': '未登录：显示的是本地缓存，点击登录',
+      demo: '未登录：显示的是演示数据，点击登录',
+      error: '同步失败：' + summarizeError(api.lastError || '') + '，点击重试'
+    };
+    badge.textContent = labels[state];
+    badge.className = 'sync-badge ' + state;
+    badge.title = titles[state];
+    badge.setAttribute('aria-label', titles[state]);
   }
 
   function setFieldError(form, name, message) {
@@ -678,7 +779,9 @@
     set('annivTitle', data.anniversary.title);
     set('annivDate', data.anniversary.date);
     set('city', data.weather.city);
-    set('weather', [data.weather.temp, data.weather.condition, data.weather.range].filter(Boolean).join(' '));
+    set('weatherTemp', data.weather.temp);
+    set('weatherCondition', data.weather.condition);
+    set('weatherRange', data.weather.range);
     set('hot', data.hotSearch.map(h => h.title + (h.url ? '|' + h.url : '')).join('\n'));
     set('apiBase', api.baseUrl);
   }
@@ -700,40 +803,50 @@
     const engines = ENGINES.map(e => '<option value="' + esc(e.id) + '"' + (e.id === data.engine ? ' selected' : '') + '>' + esc(e.name) + '</option>').join('');
     const styles = [['hill', '山谷日落（默认）'], ['aurora', '极光渐变'], ['dusk', '黄昏渐变']]
       .map(([id, name]) => '<option value="' + id + '"' + (id === data.wallpaper.style ? ' selected' : '') + '>' + name + '</option>').join('');
-    const hotText = data.hotSearch.map(h => h.title + (h.url ? '|' + h.url : '')).join('\n');
+    // 用空格分开：手机上不用再切键盘找 |
+    const hotText = data.hotSearch.map(h => h.title + (h.url ? ' ' + h.url : '')).join('\n');
 
-    showModal(
-      '<div class="modal-head"><div><h2>设置与数据同步</h2><p class="sub">主数据存放在 Cloudflare D1，本地浏览器仅保留缓存。</p></div>' +
-      '<button class="close-x" type="button" data-close aria-label="关闭">×</button></div>' +
-      '<form id="settingsForm">' +
+    const d1Section =
+      '<div class="section"><h3>Cloudflare D1</h3><div class="grid2">' +
+      '<div class="field full"><label>Worker API 地址</label><input name="apiBase" value="' + esc(api.baseUrl) + '" placeholder="' + DEFAULT_API_BASE + '">' +
+      '<span class="field-error" data-error="apiBase" hidden></span></div>' +
+      '<div class="field full"><label>管理员密码（仅登录时使用，不保存）</label>' +
+      '<div class="input-row"><input name="adminPassword" type="password" placeholder="输入后点击登录 D1" autocomplete="off">' +
+      '<button type="button" class="btn" data-toggle-password>显示</button></div>' +
+      '<p class="hint">登录后 30 天内不用再输密码。</p></div>' +
+      '</div>' +
+      '<div id="apiStatus" class="status"></div>' +
+      '<div class="actions">' +
+      '<button type="button" class="btn btn-primary" data-api="login">' + (api.authed ? '重新登录' : '登录 D1') + '</button>' +
+      '<button type="button" class="btn" data-api="pull">从 D1 拉取</button>' +
+      '<button type="button" class="btn" data-api="push">保存到 D1</button>' +
+      '<button type="button" class="btn" data-api="logout">退出登录</button>' +
+      '</div>' +
+      '<p class="hint">登录凭据存在浏览器的 HttpOnly Cookie 里（30 天），密码不会写入浏览器；登录后本地改动会自动保存到 D1。</p>' +
+      '</div>';
+
+    const generalSection =
       '<div class="section"><h3>常规</h3><div class="grid2">' +
       '<div class="field"><label>搜索引擎</label><select name="engine">' + engines + '</select></div>' +
       '<div class="field"><label>壁纸风格</label><select name="wallpaperStyle">' + styles + '</select></div>' +
       '<div class="field"><label>壁纸模糊（px）</label><input name="blur" type="number" min="0" max="20" value="' + Number(data.wallpaper.blur || 0) + '"></div>' +
       '<div class="field"><label>遮罩深浅（0 - 0.6）</label><input name="dim" type="number" min="0" max="0.6" step="0.05" value="' + Number(data.wallpaper.dim || 0) + '"></div>' +
-      '</div></div>' +
+      '</div></div>';
+
+    const contentSection =
       '<div class="section"><h3>组件内容</h3><div class="grid2">' +
       '<div class="field"><label>纪念日标题</label><input name="annivTitle" value="' + esc(data.anniversary.title) + '"></div>' +
       '<div class="field"><label>纪念日日期（YYYY-MM-DD）</label><input name="annivDate" value="' + esc(data.anniversary.date) + '"></div>' +
       '<div class="field"><label>天气城市</label><input name="city" value="' + esc(data.weather.city) + '"></div>' +
-      '<div class="field"><label>天气（温度 / 状况 / 范围，用空格分隔）</label><input name="weather" value="' + esc(data.weather.temp + ' ' + data.weather.condition + ' ' + data.weather.range) + '"></div>' +
-      '<div class="field full"><label>百度热搜（每行一条，可用 标题|网址 指定链接）</label><textarea name="hot">' + esc(hotText) + '</textarea>' +
+      '<div class="field"><label>温度</label><input name="weatherTemp" value="' + esc(data.weather.temp) + '" placeholder="15°"></div>' +
+      '<div class="field"><label>天气状况</label><input name="weatherCondition" value="' + esc(data.weather.condition) + '" placeholder="晴"></div>' +
+      '<div class="field"><label>温度范围</label><input name="weatherRange" value="' + esc(data.weather.range) + '" placeholder="15° ~ -1°"></div>' +
+      '<div class="field full"><label>百度热搜（每行一条，标题后面可直接跟网址，用空格 / | / Tab 分隔）</label>' +
+      '<textarea name="hot">' + esc(hotText) + '</textarea>' +
       '<span class="field-error" data-error="hot" hidden></span></div>' +
-      '</div></div>' +
-      '<div class="section"><h3>Cloudflare D1</h3><div class="grid2">' +
-      '<div class="field full"><label>Worker API 地址</label><input name="apiBase" value="' + esc(api.baseUrl) + '" placeholder="' + DEFAULT_API_BASE + '">' +
-      '<span class="field-error" data-error="apiBase" hidden></span></div>' +
-      '<div class="field full"><label>管理员密码（仅登录时使用，不保存）</label><input name="adminPassword" type="password" placeholder="输入后点击登录 D1" autocomplete="off"></div>' +
-      '</div>' +
-      '<div id="apiStatus" class="status"></div>' +
-      '<div class="actions">' +
-      '<button type="button" class="btn btn-primary" data-api="login">登录 D1</button>' +
-      '<button type="button" class="btn" data-api="pull">从 D1 拉取</button>' +
-      '<button type="button" class="btn" data-api="push">保存到 D1</button>' +
-      '<button type="button" class="btn" data-api="logout">退出登录</button>' +
-      '</div>' +
-      '<p class="hint">登录凭据只存在浏览器的 HttpOnly Cookie 里（30 天有效），密码不会写入浏览器。登录后本地改动会自动保存到 D1。</p>' +
-      '</div>' +
+      '</div></div>';
+
+    const backupSection =
       '<div class="section"><h3>数据备份</h3>' +
       '<div class="actions">' +
       '<button type="button" class="btn" data-action="export">导出 JSON</button>' +
@@ -743,13 +856,34 @@
       '<button type="button" class="btn btn-danger" data-action="reset-push">恢复默认并覆盖 D1</button>' +
       '</div>' +
       '<p class="hint">导入 / 恢复默认默认只修改本地缓存，不会写入 D1；需要覆盖 D1 时请使用对应的覆盖按钮并二次确认。</p>' +
-      '</div>' +
-      '<div class="actions"><button type="submit" class="btn btn-primary">保存设置</button><button type="button" class="btn" data-close>取消</button></div>' +
+      '</div>';
+
+    // 没登录时把 D1 提到最前：那正是打开设置最想做的事
+    const order = api.authed
+      ? [generalSection, contentSection, d1Section, backupSection]
+      : [d1Section, generalSection, contentSection, backupSection];
+
+    showModal(
+      '<div class="modal-head"><div><h2>设置与数据同步</h2><p class="sub">主数据存放在 Cloudflare D1，本地浏览器仅保留缓存。</p></div>' +
+      '<button class="close-x" type="button" data-close aria-label="关闭">×</button></div>' +
+      '<form id="settingsForm">' +
+      order.join('') +
+      '<div class="actions"><button type="submit" class="btn btn-primary">保存设置</button>' +
+      '<button type="button" class="btn" data-close>取消</button></div>' +
       '</form>'
     );
 
     updateApiStatus();
     const form = document.getElementById('settingsForm');
+    const pwdToggle = form.querySelector('[data-toggle-password]');
+    if (pwdToggle) {
+      pwdToggle.addEventListener('click', () => {
+        const input = form.elements.adminPassword;
+        const show = input.type === 'password';
+        input.type = show ? 'text' : 'password';
+        pwdToggle.textContent = show ? '隐藏' : '显示';
+      });
+    }
     fillSettingsForm(form);
 
     form.addEventListener('submit', event => {
@@ -766,14 +900,11 @@
       const hotLines = [];
       let badLine = 0;
       String(fd.get('hot') || '').split('\n').forEach((line, index) => {
-        const text = line.trim();
-        if (!text) return;
-        const parts = text.split('|');
-        const title = parts[0].trim() || '热搜';
-        const rawUrl = parts.slice(1).join('|').trim();
-        const url = rawUrl ? safeUrl(rawUrl) : 'https://www.baidu.com/s?wd=' + encodeURIComponent(title);
+        if (!line.trim()) return;
+        const parsed = splitHotLine(line);
+        const url = parsed.url ? safeUrl(parsed.url) : 'https://www.baidu.com/s?wd=' + encodeURIComponent(parsed.title);
         if (!url) badLine = index + 1;
-        hotLines.push({ title, url: url || '' });
+        hotLines.push({ title: parsed.title, url: url || '' });
       });
       if (badLine) {
         setFieldError(form, 'hot', '第 ' + badLine + ' 行网址无效，请填写完整网址（如 https://example.com 或 example.com）');
@@ -787,12 +918,11 @@
       data.wallpaper.dim = Math.min(.6, Math.max(0, Number(fd.get('dim')) || 0));
       data.anniversary.title = String(fd.get('annivTitle') || '纪念日');
       data.anniversary.date = String(fd.get('annivDate') || '2020-05-20');
-      const weatherParts = String(fd.get('weather') || '').trim().split(/\s+/);
       data.weather = {
-        city: String(fd.get('city') || ''),
-        temp: weatherParts[0] || '15°',
-        condition: weatherParts[1] || '晴',
-        range: weatherParts.slice(2).join(' ') || ''
+        city: String(fd.get('city') || '').trim(),
+        temp: String(fd.get('weatherTemp') || '').trim() || '15°',
+        condition: String(fd.get('weatherCondition') || '').trim() || '晴',
+        range: String(fd.get('weatherRange') || '').trim()
       };
       data.hotSearch = hotLines;
       setApiBase((baseUrl || '').replace(/\/$/, ''));
@@ -1082,11 +1212,90 @@
   let menuTarget = null;
   let longPressTimer = null;
   let longPressPoint = null;
-  // 菜单弹出后的那一次 click 属于「打开菜单」，不能顺手把链接也打开
-  let suppressClickUntil = 0;
+  // 菜单弹出后紧跟的那一次点击属于「操作菜单」，不能顺手把链接也打开。
+  // 用一次性拦截而不是时间窗：手指按久一点再松手也不会漏。
+  let swallowClickHandler = null;
+
+  function releaseClickSwallow() {
+    if (!swallowClickHandler) return;
+    document.removeEventListener('click', swallowClickHandler, true);
+    swallowClickHandler = null;
+  }
+
+  function armClickSwallow() {
+    releaseClickSwallow();
+    const handler = event => {
+      // 菜单里的点击（包括键盘激活）不能被吞掉
+      if (event.target.closest && event.target.closest('#contextMenu')) {
+        releaseClickSwallow();
+        return;
+      }
+      releaseClickSwallow();
+      event.stopPropagation();
+      event.preventDefault();
+    };
+    swallowClickHandler = handler;
+    document.addEventListener('click', handler, true);
+    // 2 秒内没等到点击就撤掉，不影响后续操作
+    setTimeout(() => { if (swallowClickHandler === handler) releaseClickSwallow(); }, 2000);
+  }
 
   function findCard(id) {
     return data.cards.find(c => c.id === id) || null;
+  }
+
+  // 删除改成可撤销：比原生 confirm 快，也不怕手滑
+  function removeCard(card) {
+    const index = data.cards.indexOf(card);
+    if (index < 0) return;
+    const label = card.title || card.type || '卡片';
+    data.cards.splice(index, 1);
+    saveData();
+    renderBoard();
+    toast('已删除「' + label + '」', {
+      action: {
+        label: '撤销',
+        onClick: () => {
+          data.cards.splice(Math.min(index, data.cards.length), 0, card);
+          saveData();
+          renderBoard();
+          toast('已撤销删除');
+        }
+      }
+    });
+  }
+
+  function removeFolderItem(card, index) {
+    const items = card.items || [];
+    const removed = items[index];
+    if (!removed) return;
+    const label = removed.name || '应用';
+    items.splice(index, 1);
+    saveData();
+    renderBoard();
+    toast('已删除「' + label + '」', {
+      action: {
+        label: '撤销',
+        onClick: () => {
+          items.splice(index, 0, removed);
+          saveData();
+          renderBoard();
+          toast('已撤销删除');
+        }
+      }
+    });
+  }
+
+  // 触屏不产生 HTML5 拖拽事件：用上下移动代替（桌面端继续支持拖拽）
+  function moveCard(card, dir) {
+    const sameCat = data.cards.filter(c => c.category === card.category);
+    const target = sameCat[sameCat.indexOf(card) + dir];
+    if (!target) return false;
+    data.cards.splice(data.cards.indexOf(card), 1);
+    data.cards.splice(data.cards.indexOf(target) + (dir > 0 ? 1 : 0), 0, card);
+    saveData();
+    renderBoard();
+    return true;
   }
 
   function closeContextMenu() {
@@ -1103,10 +1312,12 @@
       '</div></div>';
   }
 
-  function cardMenuHtml(card) {
+  function cardMenuHtml(card, canUp, canDown) {
     return '<div class="menu-title">' + esc(card.title || card.type || '卡片') + '</div>' +
       (card.url ? '<button type="button" data-menu="open">打开链接</button>' : '') +
       '<button type="button" data-menu="edit">编辑…</button>' +
+      '<button type="button" data-menu="move" data-dir="-1"' + (canUp ? '' : ' disabled') + '>上移</button>' +
+      '<button type="button" data-menu="move" data-dir="1"' + (canDown ? '' : ' disabled') + '>下移</button>' +
       sizeChips('cols', [1, 2, 4], Number(card.cols) || 1) +
       sizeChips('rows', [1, 2], Number(card.rows) || 1) +
       '<div class="menu-sep"></div>' +
@@ -1129,7 +1340,11 @@
     const item = target.itemIndex >= 0 ? (card.items || [])[target.itemIndex] : null;
     if (target.itemIndex >= 0 && !item) return;
     menuTarget = target;
-    el.contextMenu.innerHTML = item ? itemMenuHtml(item) : cardMenuHtml(card);
+    const sameCat = data.cards.filter(c => c.category === card.category);
+    const pos = sameCat.indexOf(card);
+    el.contextMenu.innerHTML = item
+      ? itemMenuHtml(item)
+      : cardMenuHtml(card, pos > 0, pos >= 0 && pos < sameCat.length - 1);
     el.contextMenu.hidden = false;
     // 桌面端贴着鼠标，靠边时往回收；≤600px 走底部抽屉样式，不需要定位
     if (window.innerWidth > 600) {
@@ -1142,7 +1357,7 @@
     }
     const first = el.contextMenu.querySelector('button');
     if (first) first.focus({ preventScroll: true });
-    suppressClickUntil = Date.now() + 700;
+    armClickSwallow();
   }
 
   function handleMenuAction(btn) {
@@ -1172,21 +1387,15 @@
       else openCardDialog(card.id);
       return;
     }
+    if (action === 'move') {
+      const dir = Number(btn.dataset.dir) || -1;
+      if (moveCard(card, dir)) toast(dir < 0 ? '已上移' : '已下移');
+      else toast(dir < 0 ? '已经是最前面了' : '已经是最后面了');
+      return;
+    }
     if (action === 'delete') {
-      if (itemIndex >= 0) {
-        const item = card.items[itemIndex] || {};
-        if (!window.confirm('确定删除「' + (item.name || '应用') + '」吗？')) return;
-        card.items.splice(itemIndex, 1);
-        saveData();
-        renderBoard();
-        toast('链接已删除');
-        return;
-      }
-      if (!window.confirm('确定删除「' + (card.title || card.type) + '」吗？')) return;
-      data.cards = data.cards.filter(c => c.id !== card.id);
-      saveData();
-      renderBoard();
-      toast('卡片已删除');
+      if (itemIndex >= 0) removeFolderItem(card, itemIndex);
+      else removeCard(card);
     }
   }
 
@@ -1194,7 +1403,10 @@
     ui.editMode = !ui.editMode;
     saveUI();
     renderBoard();
-    toast(ui.editMode ? '已进入编辑模式，可拖拽排序或修改卡片' : '已退出编辑模式');
+    if (!ui.editMode) { toast('已退出编辑模式'); return; }
+    // 触屏没有 HTML5 拖拽，别提示一个用不了的操作
+    const touchOnly = window.matchMedia && window.matchMedia('(hover: none)').matches;
+    toast(touchOnly ? '编辑模式：长按卡片可编辑、上下移动、删除' : '已进入编辑模式，可拖拽排序或右键编辑');
   }
 
   function initEvents() {
@@ -1237,7 +1449,19 @@
     });
 
     el.board.addEventListener('click', event => {
-      if (Date.now() < suppressClickUntil) return;
+      const moreBtn = event.target.closest('[data-more]');
+      if (moreBtn) {
+        const cardEl = moreBtn.closest('.card');
+        if (!cardEl) return;
+        event.stopPropagation();
+        const rect = moreBtn.getBoundingClientRect();
+        openContextMenu({ cardId: cardEl.dataset.id, itemIndex: -1 }, rect.left, rect.bottom + 6);
+        return;
+      }
+      if (event.target.closest('[data-empty-add]')) {
+        openCardDialog();
+        return;
+      }
       const opBtn = event.target.closest('[data-op]');
       const cardEl = event.target.closest('.card');
       if (!cardEl) return;
@@ -1246,13 +1470,7 @@
       if (opBtn) {
         event.stopPropagation();
         if (opBtn.dataset.op === 'edit') openCardDialog(card.id);
-        if (opBtn.dataset.op === 'delete') {
-          if (!window.confirm('确定删除「' + (card.title || card.type) + '」吗？')) return;
-          data.cards = data.cards.filter(c => c.id !== card.id);
-          saveData();
-          renderBoard();
-          toast('卡片已删除');
-        }
+        if (opBtn.dataset.op === 'delete') removeCard(card);
         return;
       }
       // 编辑模式下点击卡片正文 / 热搜 / 子项均不跳转
@@ -1293,10 +1511,12 @@
     });
 
     // 手机上没右键，靠长按 500ms 打开同一个菜单
+    let longPressOpened = false;
     el.board.addEventListener('pointerdown', event => {
       if (event.pointerType === 'mouse') return;
       const cardEl = event.target.closest('.card');
       if (!cardEl) return;
+      longPressOpened = false;
       const appEl = event.target.closest('[data-app-index]');
       const target = { cardId: cardEl.dataset.id, itemIndex: appEl ? Number(appEl.dataset.appIndex) : -1 };
       longPressPoint = { x: event.clientX, y: event.clientY };
@@ -1304,12 +1524,21 @@
       longPressTimer = setTimeout(() => {
         longPressTimer = null;
         if (!longPressPoint) return;
+        longPressOpened = true;
         openContextMenu(target, longPressPoint.x, longPressPoint.y);
         if (navigator.vibrate) navigator.vibrate(12);
       }, 500);
     });
-    el.board.addEventListener('pointerup', cancelLongPress);
-    el.board.addEventListener('pointercancel', cancelLongPress);
+    // 松手时再上拦截：菜单是这次长按开的，那一次点击不能把链接也打开
+    const endLongPress = () => {
+      cancelLongPress();
+      if (longPressOpened) {
+        longPressOpened = false;
+        armClickSwallow();
+      }
+    };
+    el.board.addEventListener('pointerup', endLongPress);
+    el.board.addEventListener('pointercancel', endLongPress);
     el.board.addEventListener('pointerleave', cancelLongPress);
     el.board.addEventListener('pointermove', event => {
       if (!longPressPoint) return;
@@ -1321,12 +1550,15 @@
       if (btn) handleMenuAction(btn);
     });
 
-    // 点空白、滚动、转屏都收起菜单，收起时吞掉紧接着的那一次点击
+    // 新的一次按下先解除拦截（否则会吃掉菜单里真正要点的那一下）；
+    // 点空白收起菜单时再重新上拦截，让这一次点击只用于「关菜单」
     document.addEventListener('pointerdown', event => {
+      releaseClickSwallow();
       if (el.contextMenu.hidden) return;
       if (event.target.closest('#contextMenu')) return;
       closeContextMenu();
-      suppressClickUntil = Date.now() + 300;
+      // 点的是另一张卡片：只用来关菜单，别顺手打开它
+      if (event.target.closest('.card')) armClickSwallow();
     }, true);
     window.addEventListener('resize', closeContextMenu);
     window.addEventListener('scroll', closeContextMenu, true);
@@ -1361,12 +1593,21 @@
     });
 
     document.getElementById('settingsBtn').addEventListener('click', openSettings);
-    document.getElementById('avatarBtn').addEventListener('click', openSettings);
-    document.getElementById('dockCheck').addEventListener('click', openSettings);
     document.getElementById('dockApps').addEventListener('click', toggleEditMode);
     document.getElementById('dockAdd').addEventListener('click', () => openCardDialog());
     document.getElementById('dockBottomAdd').addEventListener('click', () => openCardDialog());
     el.editToggle.addEventListener('click', toggleEditMode);
+    // 右上角状态：点一下就能登录 / 重试同步
+    if (el.syncBadge) {
+      el.syncBadge.addEventListener('click', async () => {
+        if (api.authed && api.lastError) {
+          const ok = await saveToApi(false);
+          if (!ok) toast('仍然无法同步：' + summarizeError(api.lastError), true);
+          return;
+        }
+        openSettings();
+      });
+    }
 
     el.importFile.addEventListener('change', () => {
       const file = el.importFile.files && el.importFile.files[0];
@@ -1437,6 +1678,7 @@
     boardPending = Boolean(api.baseUrl) && !dataDirty && !storageGet(DATA_KEY);
     renderAll();
     initEvents();
+    updateSyncBadge();
     updateClock();
     setInterval(updateClock, 30000);
     // 会话在 HttpOnly Cookie 里，浏览器会一直带着：

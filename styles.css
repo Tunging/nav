@@ -79,7 +79,7 @@ body.style-dusk .wallpaper {
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
 }
-.dock-avatar, .dock-item {
+.dock-item {
   display: grid;
   place-items: center;
   width: 34px;
@@ -91,16 +91,9 @@ body.style-dusk .wallpaper {
   color: rgba(255, 255, 255, .86);
   transition: background .18s, transform .18s;
 }
-.dock-avatar {
-  background: linear-gradient(145deg, rgba(255, 255, 255, .24), rgba(255, 255, 255, .06));
-  border: 1px solid rgba(255, 255, 255, .22);
-}
-.dock-avatar svg { width: 19px; height: 19px; }
 .dock-item svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
-.dock-avatar svg { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; }
-.dock-avatar:hover, .dock-item:hover { background: rgba(255, 255, 255, .18); transform: translateY(-1px); }
+.dock-item:hover { background: rgba(255, 255, 255, .18); transform: translateY(-1px); }
 .dock-item.active { background: rgba(255, 255, 255, .22); }
-.dock-divider { width: 20px; height: 1px; background: rgba(255, 255, 255, .18); margin: 2px 0; }
 .dock-spacer { flex: 1; min-height: 30px; }
 .dock-plus { border: 1px solid rgba(255, 255, 255, .18); }
 
@@ -122,6 +115,39 @@ body.style-dusk .wallpaper {
 }
 .gear svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; }
 .gear:hover { color: #fff; transform: rotate(60deg); }
+
+/* 右上角常驻状态：已同步 / 未登录 / 演示数据 / 同步失败 */
+.sync-badge {
+  position: fixed;
+  z-index: 19;
+  right: 16px;
+  top: 16px;
+  min-height: 26px;
+  padding: 4px 11px;
+  border: 1px solid rgba(255, 255, 255, .26);
+  border-radius: 999px;
+  background: rgba(18, 38, 25, .55);
+  color: #fff;
+  font-size: 11px;
+  letter-spacing: .3px;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  transition: background .18s;
+}
+.sync-badge::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  border-radius: 50%;
+  vertical-align: 1px;
+  background: #4ade80;
+}
+.sync-badge.signed-out::before, .sync-badge.demo::before { background: #fbbf24; }
+.sync-badge.error::before { background: #f87171; }
+.sync-badge:hover { background: rgba(18, 38, 25, .82); }
+.sync-badge:focus-visible { outline: 2px solid #6b8afd; outline-offset: 2px; }
 
 .category-nav {
   position: fixed;
@@ -309,6 +335,48 @@ body.style-dusk .wallpaper {
   outline-offset: 2px;
 }
 .card.dragging { opacity: .45; }
+
+/* 卡片右上角的"更多"：右键不容易被发现，这是可点的入口 */
+.card-more {
+  position: absolute;
+  z-index: 3;
+  top: 6px;
+  right: 6px;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, .3);
+  color: #fff;
+  font-size: 15px;
+  line-height: 1;
+  opacity: 0;
+  transition: opacity .15s, background .15s;
+}
+.card:hover .card-more,
+.card:focus-within .card-more,
+.card-more:focus-visible { opacity: 1; }
+.card-more:hover { background: rgba(0, 0, 0, .55); }
+
+/* 空分类不是"加载失败"：一句说明 + 一个入口 */
+.board-empty {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-height: 220px;
+  margin: 3px;
+  border: 1px dashed rgba(255, 255, 255, .3);
+  border-radius: 14px;
+  color: rgba(255, 255, 255, .82);
+  text-shadow: 0 1px 4px rgba(0, 0, 0, .35);
+}
+.board-empty p { margin: 0; font-size: 13px; }
 
 /* 等 D1 结果时的占位块：不抢手、不可点 */
 .card--skeleton {
@@ -516,6 +584,9 @@ body.style-dusk .wallpaper {
   font-size: 13px;
 }
 .field input:focus, .field select:focus, .field textarea:focus { border-color: #6b8afd; background: #fff; box-shadow: 0 0 0 3px rgba(107, 138, 253, .12); }
+.input-row { display: flex; align-items: center; gap: 8px; }
+.input-row input { flex: 1; min-width: 0; }
+.input-row .btn { flex: 0 0 auto; padding: 9px 12px; }
 .field textarea { min-height: 86px; resize: vertical; line-height: 1.6; }
 .field-check { display: flex; align-items: center; gap: 8px; font-size: 13px; color: #374151; }
 .field-check input { width: 16px; height: 16px; accent-color: #4f6ef7; }
@@ -583,6 +654,8 @@ body.style-dusk .wallpaper {
   touch-action: manipulation;
 }
 .context-menu button:hover, .context-menu button:focus-visible { background: rgba(0, 0, 0, .07); outline: none; }
+.context-menu button:disabled { opacity: .38; }
+.context-menu button:disabled:hover { background: transparent; }
 .context-menu button.danger { color: #c53b3b; }
 .context-menu button.danger:hover { background: rgba(197, 59, 59, .1); }
 .menu-title {
@@ -628,6 +701,17 @@ body.style-dusk .wallpaper {
 }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 .toast.error { background: #b42318; }
+.toast-action {
+  pointer-events: auto;
+  margin-left: 10px;
+  padding: 3px 10px;
+  border: 1px solid rgba(255, 255, 255, .55);
+  border-radius: 999px;
+  background: transparent;
+  color: #fff;
+  font-size: 12px;
+}
+.toast-action:hover { background: rgba(255, 255, 255, .18); }
 
 @media (max-width: 1100px) {
   :root { --cell: 108px; }
@@ -646,7 +730,7 @@ body.style-dusk .wallpaper {
 @media (max-width: 600px) {
   :root { --cell: calc((100vw - 64px) / 4); }
   .dock { left: 8px; top: 70px; width: 38px; padding: 6px 2px; gap: 4px; }
-  .dock-avatar, .dock-item { width: 30px; height: 30px; }
+  .dock-item { width: 30px; height: 30px; }
   .gear { left: 10px; bottom: calc(14px + env(safe-area-inset-bottom)); }
   .search { top: 22px; width: calc(100vw - 100px); height: 46px; }
   .engine-menu { top: 72px; }
@@ -684,6 +768,18 @@ body.style-dusk .wallpaper {
   .menu-title { padding: 6px 10px 10px; font-size: 12px; }
   /* 编辑模式的卡片操作按钮也要能点中 */
   .card-ops button { width: 26px; height: 26px; font-size: 14px; }
+  /* 右上角让给搜索框：状态角标改到右下、笔杆上面 */
+  .sync-badge { top: auto; right: 14px; bottom: calc(66px + env(safe-area-inset-bottom)); }
+  .card-more { width: 30px; height: 30px; font-size: 16px; }
+  /* 菜单打开时提示改到顶部，不要盖住底部抽屉 */
+  .toast.above-menu { bottom: auto; top: calc(12px + env(safe-area-inset-top)); transform: translate(-50%, -12px); }
+  .toast.above-menu.show { transform: translate(-50%, 0); }
+}
+
+/* 触屏没有 hover："更多"按钮常驻但别抢眼 */
+@media (hover: none) {
+  .card-more { opacity: .5; }
+  .card:active .card-more, .card-more:active { opacity: 1; }
 }
 
 /* 触屏没有 hover：去掉悬停态，只保留按下反馈 */
