@@ -569,6 +569,11 @@ body.style-dusk .wallpaper {
 .reader img { max-width: 100%; height: auto; border-radius: 8px; }
 .reader hr { margin: 16px 0; border: 0; border-top: 1px solid rgba(0, 0, 0, .12); }
 .reader del { color: #9aa0a6; }
+.reader-table-wrap { max-width: 100%; overflow-x: auto; margin: 0 0 14px; border: 1px solid rgba(0, 0, 0, .1); border-radius: 8px; }
+.reader table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.reader th, .reader td { padding: 7px 10px; text-align: left; border-bottom: 1px solid rgba(0, 0, 0, .08); white-space: nowrap; }
+.reader th { background: rgba(0, 0, 0, .04); font-weight: 600; }
+.reader tr:last-child td { border-bottom: 0; }
 .reader-empty { color: #8a9099; }
 a.btn { display: inline-flex; align-items: center; text-decoration: none; }
 

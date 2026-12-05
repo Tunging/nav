@@ -1279,9 +1279,9 @@
       '<span class="field-error" data-error="items" hidden></span>' +
       '<p class="hint">格式：[{"name":"名称","url":"https://...","mark":"字","color":"#5b7cfa"}]；name 与 url 必填。</p></div>' +
       '<div class="field full" data-article-field><label>文章正文（支持 Markdown，网格里只显示标题一行）</label>' +
-      '<textarea name="content" rows="8" placeholder="# 标题&#10;&#10;**粗体**、*斜体*、[链接](https://...)、- 列表、``` 代码块 ```">' + esc(card && card.content ? card.content : '') + '</textarea>' +
+      '<textarea name="content" rows="8" placeholder="# 标题&#10;&#10;| 列一 | 列二 |&#10;| --- | ---: |&#10;| A | B |">' + esc(card && card.content ? card.content : '') + '</textarea>' +
       '<span class="field-error" data-error="content" hidden></span>' +
-      '<p class="hint">支持标题、粗斜体、行内代码与代码块、链接、图片、列表、引用、分隔线；标题留空时自动取正文第一行。</p></div>' +
+      '<p class="hint">支持标题、粗斜体、代码块、链接、图片、列表、引用、分隔线、表格（| 列 | 列 | + | --- | --- |）；标题留空时自动取正文第一行。</p></div>' +
       '</div><div class="actions"><button type="submit" class="btn btn-primary">保存卡片</button><button type="button" class="btn" data-close>取消</button></div></form>'
     );
 
@@ -1489,7 +1489,40 @@
     };
     const flushAll = () => { flushParagraph(); flushList(); };
 
-    for (const line of lines) {
+    const splitCells = row => row.trim().replace(/^\||\|$/g, '').split('|').map(s => s.trim());
+    const isTableDivider = row => {
+      const cells = splitCells(row);
+      return cells.length > 0 && cells.every(cell => /^:?-{1,}:?$/.test(cell));
+    };
+
+    // 表格只在「表头行 + 分隔行 + 至少一行数据」时成立，避免把普通带竖线的句子误判
+    const tableAt = i => {
+      if (!lines[i].includes('|') || i + 1 >= lines.length || !isTableDivider(lines[i + 1])) return -1;
+      const count = splitCells(lines[i]).length;
+      if (splitCells(lines[i + 1]).length !== count) return -1;
+      let end = i + 2;
+      while (end < lines.length && lines[end].trim() && lines[end].includes('|')) end += 1;
+      return end > i + 2 ? end : -1;
+    };
+
+    const renderTable = (start, end) => {
+      const head = splitCells(lines[start]);
+      const aligns = splitCells(lines[start + 1]).map(cell =>
+        cell.startsWith(':') && cell.endsWith(':') ? 'center' : cell.endsWith(':') ? 'right' : cell.startsWith(':') ? 'left' : ''
+      );
+      const style = aligns.map(a => a ? ' style="text-align:' + a + '"' : '');
+      const body = lines.slice(start + 2, end).map(row => {
+        const cells = splitCells(row);
+        return '<tr>' + head.map((_, i) => '<td' + (style[i] || '') + '>' + inline(esc(cells[i] || '')) + '</td>').join('') + '</tr>';
+      }).join('');
+      blocks.push('<div class="reader-table-wrap"><table><thead><tr>' +
+        head.map((cell, i) => '<th' + (style[i] || '') + '>' + inline(esc(cell)) + '</th>').join('') +
+        '</tr></thead><tbody>' + body + '</tbody></table></div>');
+      return end;
+    };
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
       if (/^\s*```/.test(line)) {
         if (inCode) {
           blocks.push('<pre><code>' + codeLines.join('\n') + '</code></pre>');
@@ -1502,6 +1535,13 @@
         continue;
       }
       if (inCode) { codeLines.push(esc(line)); continue; }
+
+      const tableEnd = tableAt(i);
+      if (tableEnd > 0) {
+        flushAll();
+        i = renderTable(i, tableEnd) - 1;
+        continue;
+      }
 
       const trimmed = line.trim();
       if (!trimmed) { flushAll(); continue; }
