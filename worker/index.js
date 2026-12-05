@@ -426,6 +426,60 @@ async function replaceState(env, state, now) {
   return { ok: true, updatedAt: now };
 }
 
+// 热搜代理：百度这个接口不带 CORS，浏览器直连会被拦；在边缘抓一次，缓存 10 分钟
+async function hotBoard(request, env) {
+  const cache = caches.default;
+  const cacheKey = new Request(new URL('/api/widget/hot', new URL(request.url).origin).toString(), { method: 'GET' });
+  const headers = {
+    ...corsHeaders(request, env),
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'public, max-age=600'
+  };
+  const hit = await cache.match(cacheKey);
+  if (hit) return new Response(hit.body, { status: 200, headers });
+
+  const items = [];
+  try {
+    const upstream = await fetch('https://top.baidu.com/api/board?platform=wise&tab=realtime', {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36',
+        Referer: 'https://top.baidu.com/board?tab=realtime'
+      }
+    });
+    if (upstream.ok) {
+      const payload = await upstream.json();
+      const seen = new Set();
+      // 结构随版本变过几次：递归找带 word 的节点，别写死层级
+      const walk = node => {
+        if (Array.isArray(node)) { node.forEach(walk); return; }
+        if (!node || typeof node !== 'object') return;
+        if (typeof node.word === 'string' && node.word.trim()) {
+          const title = node.word.trim();
+          if (!seen.has(title) && items.length < 10) {
+            seen.add(title);
+            items.push({
+              title,
+              url: typeof node.url === 'string' && /^https?:\/\//.test(node.url)
+                ? node.url
+                : 'https://www.baidu.com/s?wd=' + encodeURIComponent(title)
+            });
+          }
+          return;
+        }
+        Object.values(node).forEach(walk);
+      };
+      walk(payload && payload.data && payload.data.cards);
+    }
+  } catch (error) {
+    console.error('热搜抓取失败', error);
+  }
+
+  const response = new Response(JSON.stringify({ items, updatedAt: Date.now() }), { status: 200, headers });
+  // 空结果不写缓存，下次请求还能再试
+  if (items.length) await cache.put(cacheKey, response.clone());
+  return response;
+}
+
 async function handleApi(request, env) {
   const url = new URL(request.url);
   const path = url.pathname;
@@ -438,6 +492,11 @@ async function handleApi(request, env) {
 
   if (path === '/api/health' && method === 'GET') {
     return json({ ok: true, time: Date.now() }, 200, request, env);
+  }
+
+  // 公开的只读小组件数据（不带用户数据，不需要登录）
+  if (path === '/api/widget/hot' && method === 'GET') {
+    return hotBoard(request, env);
   }
 
   if (path === '/api/login' && method === 'POST') {

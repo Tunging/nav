@@ -51,6 +51,200 @@
   let toastTimer = null;
   let dragId = null;
 
+  // ===== 实时小组件：打开页面就抓一次，失败则退回卡片里配置的内容 =====
+  const WIDGET_KEY = 'wetab-nav:widgets:v1';
+  const GEO_KEY = 'wetab-nav:geo:v1';
+  const WIDGET_TTL = { weather: 20 * 60e3, hot: 5 * 60e3, quote: 30 * 60e3 };
+  const WMO_TEXT = {
+    0: '晴', 1: '少云', 2: '多云', 3: '阴', 45: '雾', 48: '雾凇',
+    51: '毛毛雨', 53: '毛毛雨', 55: '毛毛雨', 56: '冻雨', 57: '冻雨',
+    61: '小雨', 63: '中雨', 65: '大雨', 66: '冻雨', 67: '冻雨',
+    71: '小雪', 73: '中雪', 75: '大雪', 77: '米雪',
+    80: '阵雨', 81: '阵雨', 82: '强阵雨', 85: '阵雪', 86: '阵雪',
+    95: '雷阵雨', 96: '雷阵雨伴冰雹', 99: '雷阵雨伴冰雹'
+  };
+
+  let widgets = loadWidgets();
+  let widgetGeo = loadGeo();
+  let widgetTimer = null;
+  const widgetBusy = { weather: false, hot: false, quote: false };
+
+  function loadWidgets() {
+    const out = { weather: null, hot: null, quote: null };
+    try {
+      const raw = storageGet(WIDGET_KEY);
+      if (!raw) return out;
+      const parsed = JSON.parse(raw) || {};
+      ['weather', 'hot', 'quote'].forEach(key => {
+        const item = parsed[key];
+        if (item && typeof item.ts === 'number' && item.data) out[key] = { ts: item.ts, data: item.data };
+      });
+    } catch (_) { /* 坏数据就当没有，下次重新抓 */ }
+    return out;
+  }
+
+  function saveWidgets() {
+    storageSet(WIDGET_KEY, JSON.stringify(widgets));
+  }
+
+  function loadGeo() {
+    try {
+      const parsed = JSON.parse(storageGet(GEO_KEY) || 'null');
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch (_) { return {}; }
+  }
+
+  async function fetchJson(url, timeoutMs) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs || 8000);
+    try {
+      const response = await fetch(url, { signal: controller.signal });
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      return await response.json();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function geocodeCity(city) {
+    if (widgetGeo[city]) return widgetGeo[city];
+    const payload = await fetchJson('https://geocoding-api.open-meteo.com/v1/search?count=1&language=zh&format=json&name=' + encodeURIComponent(city));
+    const first = payload && Array.isArray(payload.results) ? payload.results[0] : null;
+    if (!first) throw new Error('没有找到城市：' + city);
+    const geo = { lat: first.latitude, lon: first.longitude, name: first.name };
+    widgetGeo[city] = geo;
+    storageSet(GEO_KEY, JSON.stringify(widgetGeo));
+    return geo;
+  }
+
+  async function ensureWeather() {
+    // 允许「北京 · 东城」这种写法：地理编码只认城市名
+    const city = String(data.weather.city || '').split(/[·,，]/)[0].trim();
+    if (!city || widgetBusy.weather) return;
+    const cached = widgets.weather;
+    if (cached && cached.data && cached.data.city === city && Date.now() - cached.ts < WIDGET_TTL.weather) return;
+    widgetBusy.weather = true;
+    try {
+      const geo = await geocodeCity(city);
+      const payload = await fetchJson('https://api.open-meteo.com/v1/forecast?latitude=' + geo.lat + '&longitude=' + geo.lon +
+        '&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1');
+      const current = payload.current || {};
+      const daily = payload.daily || {};
+      const temp = Math.round(Number(current.temperature_2m));
+      if (!Number.isFinite(temp)) throw new Error('天气数据无效');
+      const max = Math.round(Number((daily.temperature_2m_max || [])[0]));
+      const min = Math.round(Number((daily.temperature_2m_min || [])[0]));
+      widgets.weather = {
+        ts: Date.now(),
+        data: {
+          city: geo.name || city,
+          temp: temp + '°',
+          condition: WMO_TEXT[Number(current.weather_code)] || '',
+          range: Number.isFinite(max) && Number.isFinite(min) ? max + '° ~ ' + min + '°' : ''
+        }
+      };
+      saveWidgets();
+      paintWidget('weather');
+    } catch (error) {
+      console.warn('天气获取失败，继续显示手动配置', error);
+    } finally {
+      widgetBusy.weather = false;
+    }
+  }
+
+  async function ensureHot() {
+    if (!api.baseUrl || widgetBusy.hot) return;
+    const cached = widgets.hot;
+    if (cached && Array.isArray(cached.data) && Date.now() - cached.ts < WIDGET_TTL.hot) return;
+    widgetBusy.hot = true;
+    try {
+      const payload = await fetchJson(api.baseUrl.replace(/\/$/, '') + '/api/widget/hot');
+      const items = (Array.isArray(payload.items) ? payload.items : [])
+        .filter(item => item && typeof item.title === 'string' && item.title.trim())
+        .slice(0, 10)
+        .map(item => {
+          const title = item.title.trim();
+          return { title, url: safeUrl(item.url) || 'https://www.baidu.com/s?wd=' + encodeURIComponent(title) };
+        });
+      if (!items.length) throw new Error('热搜为空');
+      widgets.hot = { ts: Date.now(), data: items };
+      saveWidgets();
+      paintWidget('hot');
+    } catch (error) {
+      console.warn('热搜获取失败，继续显示配置的列表', error);
+    } finally {
+      widgetBusy.hot = false;
+    }
+  }
+
+  async function ensureQuote() {
+    if (widgetBusy.quote) return;
+    const cached = widgets.quote;
+    if (cached && cached.data && Date.now() - cached.ts < WIDGET_TTL.quote) return;
+    widgetBusy.quote = true;
+    try {
+      const payload = await fetchJson('https://v1.hitokoto.cn/?encode=json&c=k');
+      const text = String(payload.hitokoto || '').trim();
+      if (!text) throw new Error('空内容');
+      widgets.quote = {
+        ts: Date.now(),
+        data: { text, from: String(payload.from || payload.from_who || '').trim() }
+      };
+      saveWidgets();
+      paintWidget('quote');
+    } catch (error) {
+      console.warn('一言获取失败', error);
+    } finally {
+      widgetBusy.quote = false;
+    }
+  }
+
+  function weatherInner() {
+    const live = widgets.weather && widgets.weather.data;
+    const w = live || data.weather;
+    const city = String(w.city || '').trim();
+    const meta = city
+      ? [city, w.range, live ? '实时' : ''].filter(Boolean).join(' · ')
+      : '未设置城市 · 在设置里填写';
+    return '<div class="weather-top"><strong>' + esc(w.temp || '--') + '</strong><span>' + esc(w.condition || '') + '</span></div>' +
+      '<div class="weather-meta">' + esc(meta) + '</div>';
+  }
+
+  function hotInner() {
+    const live = widgets.hot && Array.isArray(widgets.hot.data) && widgets.hot.data.length ? widgets.hot.data : null;
+    const items = live || data.hotSearch;
+    return '<div class="hot-head"><strong>百度热搜</strong>' + (live ? '<span class="live-chip">实时</span>' : '') + '</div>' +
+      '<ol class="hot-list">' + items.slice(0, 5).map((h, i) =>
+        '<li tabindex="0" role="button" aria-label="打开热搜：' + esc(h.title) + '" data-hot-url="' + esc(h.url || '') + '"><i>' + (i + 1) + '</i><span>' + esc(h.title) + '</span></li>'
+      ).join('') + '</ol>';
+  }
+
+  function quoteInner() {
+    const quote = widgets.quote && widgets.quote.data;
+    if (!quote || !quote.text) return '<div class="quote-text quote-loading">正在获取…</div>';
+    return '<div class="quote-text">' + esc(quote.text) + '</div>' +
+      (quote.from ? '<div class="quote-from">— ' + esc(quote.from) + '</div>' : '');
+  }
+
+  function paintWidget(type) {
+    const nodes = document.querySelectorAll('#board [data-widget="' + type + '"]');
+    if (!nodes.length) return;
+    const html = type === 'weather' ? weatherInner() : type === 'hot' ? hotInner() : quoteInner();
+    nodes.forEach(node => { node.innerHTML = html; });
+  }
+
+  function scheduleWidgetRefresh() {
+    clearTimeout(widgetTimer);
+    widgetTimer = setTimeout(refreshWidgets, 80);
+  }
+
+  function refreshWidgets() {
+    const types = new Set(data.cards.filter(c => c.category === ui.activeCategory).map(c => c.type));
+    if (types.has('weather')) ensureWeather();
+    if (types.has('hot')) ensureHot();
+    if (types.has('quote')) ensureQuote();
+  }
+
   function storageGet(key) {
     try { return localStorage.getItem(key); } catch (_) { return null; }
   }
@@ -142,7 +336,7 @@
       engine: 'baidu',
       wallpaper: { style: 'hill', blur: 0, dim: 0.1 },
       anniversary: { title: '与 Tina 相识', date: '2020-05-20' },
-      weather: { city: '北京 · 东城', temp: '15°', condition: '晴', range: '15° ~ -1°' },
+      weather: { city: '北京', temp: '15°', condition: '晴', range: '15° ~ -1°' },
       hotSearch: [
         { title: '保护好传承好利用好非物质文化遗产', url: 'https://www.baidu.com/s?wd=非物质文化遗产' },
         { title: '中国人真是“走到哪吃到哪”', url: 'https://www.baidu.com/s?wd=中国人走到哪吃到哪' },
@@ -175,6 +369,7 @@
         { id: 'writing', type: 'mini', style: 'mini-ai', category: 'home', cols: 2, rows: 1, title: 'AI写作', subtitle: '启发灵感、一键成文', url: 'https://www.wetab.link' },
         { id: 'ppt-tpl', type: 'mini', style: 'mini-ppt', category: 'home', cols: 2, rows: 1, title: 'PPT模板', subtitle: '在线编辑', url: 'https://www.wetab.link' },
         { id: 'calendar', type: 'calendar', category: 'home', cols: 2, rows: 1 },
+        { id: 'quote', type: 'quote', category: 'home', cols: 2, rows: 2 },
         { id: 'xhs-tpl', type: 'mini', style: 'mini-xhs', category: 'home', cols: 2, rows: 1, title: '小红书模板', subtitle: '在线编辑', url: 'https://www.xiaohongshu.com' },
         { id: 'weather', type: 'weather', category: 'home', cols: 2, rows: 1 },
         { id: 'image-editor', type: 'mini', style: 'mini-image', category: 'home', cols: 2, rows: 1, title: '图片编辑器', subtitle: '在线图片编辑', url: 'https://www.wetab.link' },
@@ -627,10 +822,7 @@
       case 'promo':
         return '<h3>' + esc(card.title) + '</h3><p>' + esc(card.subtitle) + '</p><span class="promo-cta">' + esc(card.cta || 'Start') + '</span>';
       case 'hot':
-        return '<div class="hot-head"><strong>百度热搜</strong></div>' +
-          '<ol class="hot-list">' + data.hotSearch.slice(0, 5).map((h, i) =>
-            '<li tabindex="0" role="button" aria-label="打开热搜：' + esc(h.title) + '" data-hot-url="' + esc(h.url || '') + '"><i>' + (i + 1) + '</i><span>' + esc(h.title) + '</span></li>'
-          ).join('') + '</ol>';
+        return '<div class="w-body" data-widget="hot">' + hotInner() + '</div>';
       case 'folder':
         return '<div class="folder-head"><strong>' + esc(card.title || '文件夹') + '</strong><span>' + (card.items || []).length + ' 个应用</span></div>' +
           '<div class="folder-grid">' + (card.items || []).map((item, index) =>
@@ -644,11 +836,10 @@
         return '<div class="calendar-top"><strong>' + now.getDate() + '</strong><span>' + weekdays[now.getDay()] + '</span></div>' +
           '<div class="calendar-meta">' + now.getFullYear() + '年' + (now.getMonth() + 1) + '月</div>';
       }
-      case 'weather': {
-        const w = data.weather;
-        return '<div class="weather-top"><strong>' + esc(w.temp) + '</strong><span>' + esc(w.condition) + '</span></div>' +
-          '<div class="weather-meta">' + esc(w.city) + ' · ' + esc(w.range) + '</div>';
-      }
+      case 'weather':
+        return '<div class="w-body" data-widget="weather">' + weatherInner() + '</div>';
+      case 'quote':
+        return '<div class="w-body" data-widget="quote">' + quoteInner() + '</div>';
       case 'mindmap':
       case 'pdf':
         return '<h3>' + esc(card.title) + '</h3><p>' + esc(card.subtitle) + '</p>';
@@ -713,6 +904,7 @@
         (ui.editMode ? ' draggable="true"' : '') + '>' +
         cardOps(card) + cardMoreButton() + cardInner(card) + '</div>';
     }).join('') + '<button type="button" class="card card--add" data-add-card aria-label="添加卡片"><span aria-hidden="true">＋</span></button>';
+    scheduleWidgetRefresh();
     updateClock();
   }
 
@@ -847,11 +1039,11 @@
       '<div class="section"><h3>组件内容</h3><div class="grid2">' +
       '<div class="field"><label>纪念日标题</label><input name="annivTitle" value="' + esc(data.anniversary.title) + '"></div>' +
       '<div class="field"><label>纪念日日期（YYYY-MM-DD）</label><input name="annivDate" value="' + esc(data.anniversary.date) + '"></div>' +
-      '<div class="field"><label>天气城市</label><input name="city" value="' + esc(data.weather.city) + '"></div>' +
-      '<div class="field"><label>温度</label><input name="weatherTemp" value="' + esc(data.weather.temp) + '" placeholder="15°"></div>' +
-      '<div class="field"><label>天气状况</label><input name="weatherCondition" value="' + esc(data.weather.condition) + '" placeholder="晴"></div>' +
-      '<div class="field"><label>温度范围</label><input name="weatherRange" value="' + esc(data.weather.range) + '" placeholder="15° ~ -1°"></div>' +
-      '<div class="field full"><label>百度热搜（每行一条，标题后面可直接跟网址，用空格 / | / Tab 分隔）</label>' +
+      '<div class="field"><label>天气城市（填城市名，打开页面自动获取实时天气）</label><input name="city" value="' + esc(data.weather.city) + '" placeholder="北京"></div>' +
+      '<div class="field"><label>温度（获取失败时的兜底）</label><input name="weatherTemp" value="' + esc(data.weather.temp) + '" placeholder="15°"></div>' +
+      '<div class="field"><label>天气状况（兜底）</label><input name="weatherCondition" value="' + esc(data.weather.condition) + '" placeholder="晴"></div>' +
+      '<div class="field"><label>温度范围（兜底）</label><input name="weatherRange" value="' + esc(data.weather.range) + '" placeholder="15° ~ -1°"></div>' +
+      '<div class="field full"><label>热搜兜底列表（打开页面会自动获取实时榜单；获取失败时显示这里，每行一条，标题后可跟网址）</label>' +
       '<textarea name="hot">' + esc(hotText) + '</textarea>' +
       '<span class="field-error" data-error="hot" hidden></span></div>' +
       '</div></div>';
@@ -1046,7 +1238,7 @@
     const card = id ? data.cards.find(c => c.id === id) : null;
     const value = key => esc(card && card[key] != null ? card[key] : '');
     const itemsText = card && Array.isArray(card.items) ? JSON.stringify(card.items, null, 2) : '[]';
-    const options = [['link', '普通网址'], ['promo', '推广大卡片'], ['mini', '横向小卡片'], ['folder', '应用文件夹'], ['hot', '百度热搜'], ['anniversary', '纪念日'], ['calendar', '日历'], ['weather', '天气'], ['mindmap', '思维导图'], ['pdf', 'PDF 工具箱']]
+    const options = [['link', '普通网址'], ['promo', '推广大卡片'], ['mini', '横向小卡片'], ['folder', '应用文件夹'], ['hot', '百度热搜（实时）'], ['anniversary', '纪念日'], ['calendar', '日历'], ['weather', '天气（实时）'], ['quote', '一言（实时）'], ['mindmap', '思维导图'], ['pdf', 'PDF 工具箱']]
       .map(([v, name]) => '<option value="' + v + '"' + (card && card.type === v ? ' selected' : '') + '>' + name + '</option>').join('');
     const categoryOptions = data.categories.map(c => '<option value="' + esc(c.id) + '"' + ((card ? card.category : ui.activeCategory) === c.id ? ' selected' : '') + '>' + esc(c.name) + '</option>').join('');
 
@@ -1620,6 +1812,10 @@
     document.getElementById('dockAdd').addEventListener('click', () => openCardDialog());
     document.getElementById('dockBottomAdd').addEventListener('click', () => openCardDialog());
     el.editToggle.addEventListener('click', toggleEditMode);
+    // 切回标签页时顺手刷一次（手机上经常是「放着很久再打开」）
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) refreshWidgets();
+    });
     // 右上角状态：点一下就能登录 / 重试同步
     if (el.syncBadge) {
       el.syncBadge.addEventListener('click', async () => {

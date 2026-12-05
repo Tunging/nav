@@ -493,6 +493,30 @@ body.style-dusk .wallpaper {
 .calendar-meta { margin-top: 12px; font-size: 12px; opacity: .85; }
 
 .card--weather { padding: 14px 16px; background: linear-gradient(225deg, #ffedcf, #dff3ff 48%, #bde1ff); color: #24384a; }
+/* 实时数据的小角标 */
+.live-chip {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(255, 107, 53, .14);
+  color: #ff6b35;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: .2px;
+}
+
+.card--quote {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
+  color: #5b4636;
+  background: linear-gradient(135deg, #fff7e8, #ffe8d2);
+}
+.quote-text { font-size: 14px; line-height: 1.6; }
+.quote-from { font-size: 12px; opacity: .62; }
+.quote-loading { opacity: .5; }
+
 .weather-top { display: flex; align-items: baseline; gap: 8px; }
 .weather-top strong { font-size: 32px; font-weight: 500; line-height: 1; }
 .weather-top span { font-size: 12px; }
