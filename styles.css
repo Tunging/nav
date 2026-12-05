@@ -513,6 +513,33 @@ body.style-dusk .wallpaper {
   color: #5b4636;
   background: linear-gradient(135deg, #fff7e8, #ffe8d2);
 }
+/* 文章卡片：网格里只露一行标题，点开是完整阅读视图 */
+.card--article {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+  background: rgba(255, 255, 255, .9);
+  color: #2b3038;
+}
+.article-tag { align-self: flex-start; font-size: 10px; letter-spacing: .16em; color: #b08968; }
+.article-line { font-size: 14px; line-height: 1.5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.reader {
+  max-height: 58dvh;
+  overflow-y: auto;
+  margin: 4px 0 16px;
+  padding-right: 4px;
+  font-size: 14px;
+  line-height: 1.85;
+  color: #2b3038;
+  overscroll-behavior: contain;
+}
+.reader p { margin: 0 0 12px; }
+.reader-empty { color: #8a9099; }
+a.btn { display: inline-flex; align-items: center; text-decoration: none; }
+
 .quote-text { font-size: 14px; line-height: 1.6; }
 .quote-from { font-size: 12px; opacity: .62; }
 .quote-loading { opacity: .5; }

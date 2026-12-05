@@ -467,6 +467,8 @@
         ['style', 'title', 'subtitle', 'cta', 'mark'].forEach(key => {
           if (c[key] != null) card[key] = String(c[key]);
         });
+        // 文章正文：整段存进卡片，长度上限防止一条卡片把整包数据撑爆
+        if (c.content != null) card.content = String(c.content).slice(0, 20000);
         if (c.color != null) card.color = safeColor(c.color);
         if (c.url != null) {
           const url = safeUrl(c.url);
@@ -843,6 +845,9 @@
         return '<div class="w-body" data-widget="weather">' + weatherInner() + '</div>';
       case 'quote':
         return '<div class="w-body" data-widget="quote">' + quoteInner() + '</div>';
+      case 'article':
+        return '<div class="article-inner"><span class="article-tag">文章</span>' +
+          '<div class="article-line">' + esc(articleTitle(card)) + '</div></div>';
       case 'mindmap':
       case 'pdf':
         return '<h3>' + esc(card.title) + '</h3><p>' + esc(card.subtitle) + '</p>';
@@ -854,11 +859,19 @@
   }
 
   function cardLabel(card) {
-    const names = { anniversary: '纪念日', hot: '百度热搜', folder: '应用文件夹', calendar: '日历', weather: '天气' };
-    const name = card.title || names[card.type] || '网址';
+    const names = { anniversary: '纪念日', hot: '百度热搜', folder: '应用文件夹', calendar: '日历', weather: '天气', quote: '一言', article: '文章' };
+    const name = card.type === 'article' ? articleTitle(card) : (card.title || names[card.type] || '网址');
     if (ui.editMode) return '编辑模式：' + name;
-    const actionable = card.url || card.type === 'hot' || card.type === 'folder';
+    const actionable = card.url || card.type === 'hot' || card.type === 'folder' || card.type === 'article';
     return name + (actionable ? '，按回车打开' : '');
+  }
+
+  // 文章卡片在网格里只占一行：优先用标题，没有标题就取正文第一行
+  function articleTitle(card) {
+    const title = String(card.title || '').trim();
+    if (title) return title;
+    const first = String(card.content || '').split('\n').map(s => s.trim()).filter(Boolean)[0];
+    return first || '未命名文章';
   }
 
   // 等 D1 时占位：用同样的网格排几块半透明块，比「空板」和「假数据」都诚实
@@ -1241,7 +1254,7 @@
     const card = id ? data.cards.find(c => c.id === id) : null;
     const value = key => esc(card && card[key] != null ? card[key] : '');
     const itemsText = card && Array.isArray(card.items) ? JSON.stringify(card.items, null, 2) : '[]';
-    const options = [['link', '普通网址'], ['promo', '推广大卡片'], ['mini', '横向小卡片'], ['folder', '应用文件夹'], ['hot', '百度热搜（实时）'], ['anniversary', '纪念日'], ['calendar', '日历'], ['weather', '天气（实时）'], ['quote', '一言（实时）'], ['mindmap', '思维导图'], ['pdf', 'PDF 工具箱']]
+    const options = [['link', '普通网址'], ['article', '文章卡片（单行标题，点击阅读）'], ['promo', '推广大卡片'], ['mini', '横向小卡片'], ['folder', '应用文件夹'], ['hot', '百度热搜（实时）'], ['anniversary', '纪念日'], ['calendar', '日历'], ['weather', '天气（实时）'], ['quote', '一言（实时）'], ['mindmap', '思维导图'], ['pdf', 'PDF 工具箱']]
       .map(([v, name]) => '<option value="' + v + '"' + (card && card.type === v ? ' selected' : '') + '>' + name + '</option>').join('');
     const categoryOptions = data.categories.map(c => '<option value="' + esc(c.id) + '"' + ((card ? card.category : ui.activeCategory) === c.id ? ' selected' : '') + '>' + esc(c.name) + '</option>').join('');
 
@@ -1264,14 +1277,23 @@
       '<textarea name="items">' + esc(itemsText) + '</textarea>' +
       '<span class="field-error" data-error="items" hidden></span>' +
       '<p class="hint">格式：[{"name":"名称","url":"https://...","mark":"字","color":"#5b7cfa"}]；name 与 url 必填。</p></div>' +
+      '<div class="field full" data-article-field><label>文章正文（换行分段，网格里只显示标题一行）</label>' +
+      '<textarea name="content" rows="8" placeholder="把想存的文章贴进来">' + esc(card && card.content ? card.content : '') + '</textarea>' +
+      '<span class="field-error" data-error="content" hidden></span>' +
+      '<p class="hint">标题留空时，自动取正文第一行；「网址」可选，填了会在阅读页显示「打开原文」。</p></div>' +
       '</div><div class="actions"><button type="submit" class="btn btn-primary">保存卡片</button><button type="button" class="btn" data-close>取消</button></div></form>'
     );
 
     const form = document.getElementById('cardForm');
     const folderField = form.querySelector('[data-folder-field]');
-    const toggleFolder = () => { if (folderField) folderField.hidden = form.elements.type.value !== 'folder'; };
-    form.elements.type.addEventListener('change', toggleFolder);
-    toggleFolder();
+    const articleField = form.querySelector('[data-article-field]');
+    const toggleTypeFields = () => {
+      const type = form.elements.type.value;
+      if (folderField) folderField.hidden = type !== 'folder';
+      if (articleField) articleField.hidden = type !== 'article';
+    };
+    form.elements.type.addEventListener('change', toggleTypeFields);
+    toggleTypeFields();
 
     form.addEventListener('submit', event => {
       event.preventDefault();
@@ -1330,8 +1352,18 @@
         updates.items = items;
         setFieldError(form, 'items', '');
       }
+      if (type === 'article') {
+        const content = String(fd.get('content') || '').trim();
+        if (!content) {
+          setFieldError(form, 'content', '请填写文章正文');
+          return;
+        }
+        setFieldError(form, 'content', '');
+        updates.content = content;
+      }
       if (card) {
         if (type !== 'folder') delete card.items;
+        if (type !== 'article') delete card.content;
         Object.assign(card, updates);
       } else {
         data.cards.push({ id: uid(), ...updates });
@@ -1404,12 +1436,31 @@
     window.open(target, '_blank', 'noopener,noreferrer');
   }
 
+  // 文章卡片：网格里只露一行，点开是完整的阅读视图
+  function openArticle(card) {
+    const paragraphs = String(card.content || '').split(/\n+/).map(s => s.trim()).filter(Boolean);
+    const body = paragraphs.length
+      ? paragraphs.map(p => '<p>' + esc(p) + '</p>').join('')
+      : '<p class="reader-empty">这篇文章还没有正文，右键卡片选「编辑」补上。</p>';
+    showModal(
+      '<div class="modal-head"><div><h2>' + esc(articleTitle(card)) + '</h2>' +
+      (card.subtitle ? '<p class="sub">' + esc(card.subtitle) + '</p>' : '') + '</div>' +
+      '<button class="close-x" type="button" data-close aria-label="关闭">×</button></div>' +
+      '<div class="reader">' + body + '</div>' +
+      '<div class="actions">' +
+      (card.url ? '<a class="btn btn-primary" href="' + esc(card.url) + '" target="_blank" rel="noopener noreferrer">打开原文</a>' : '') +
+      '<button type="button" class="btn" data-close>关闭</button>' +
+      '</div>'
+    );
+  }
+
   function openFromCard(card, target) {
     if (ui.editMode) return;
     const hot = target && target.closest ? target.closest('[data-hot-url]') : null;
     if (hot) { openCard(hot.dataset.hotUrl); return; }
     const app = target && target.closest ? target.closest('[data-app-url]') : null;
     if (app) { openCard(app.dataset.appUrl); return; }
+    if (card.type === 'article') { openArticle(card); return; }
     openCard(card.url);
   }
 
@@ -1520,6 +1571,7 @@
   function cardMenuHtml(card, canUp, canDown) {
     return '<div class="menu-title">' + esc(card.title || card.type || '卡片') + '</div>' +
       (card.url ? '<button type="button" data-menu="open">打开链接</button>' : '') +
+      (card.type === 'article' ? '<button type="button" data-menu="read">阅读全文</button>' : '') +
       '<button type="button" data-menu="edit">编辑…</button>' +
       '<button type="button" data-menu="move" data-dir="-1"' + (canUp ? '' : ' disabled') + '>上移</button>' +
       '<button type="button" data-menu="move" data-dir="1"' + (canDown ? '' : ' disabled') + '>下移</button>' +
@@ -1585,6 +1637,10 @@
     closeContextMenu();
     if (action === 'open') {
       openCard(itemIndex >= 0 ? (card.items[itemIndex] || {}).url : card.url);
+      return;
+    }
+    if (action === 'read') {
+      openArticle(card);
       return;
     }
     if (action === 'edit') {
