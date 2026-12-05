@@ -28,7 +28,9 @@
     toast: document.getElementById('toast'),
     importFile: document.getElementById('importFile'),
     editToggle: document.getElementById('editToggle'),
-    mobileCategory: document.getElementById('mobileCategory'),
+    mobileEdit: document.getElementById('mobileEdit'),
+    tabbar: document.getElementById('tabbar'),
+    boardScroll: document.getElementById('boardScroll'),
     contextMenu: document.getElementById('contextMenu'),
     syncBadge: document.getElementById('syncBadge')
   };
@@ -550,7 +552,7 @@
     // 还在等 D1：分类也先空着，别先刷一版演示分类
     if (boardPending) {
       el.categoryNav.innerHTML = '';
-      if (el.mobileCategory) el.mobileCategory.innerHTML = '';
+      if (el.tabbar) el.tabbar.innerHTML = '';
       return;
     }
     // 分类可能在导入或删除后消失：回落到「主页」，否则桌面一片空白、手机下拉却显示另一个分类
@@ -562,12 +564,15 @@
       '<button type="button" tabindex="0" data-category="' + esc(c.id) + '" class="' + (c.id === ui.activeCategory ? 'active' : '') +
       '" aria-label="切换到' + esc(c.name) + '" aria-pressed="' + (c.id === ui.activeCategory ? 'true' : 'false') + '">' + esc(c.name) + '</button>'
     ).join('');
-    // 小屏隐藏侧边分类栏，用下拉框提供同等功能
-    if (el.mobileCategory) {
-      el.mobileCategory.innerHTML = data.categories.map(c =>
-        '<option value="' + esc(c.id) + '">' + esc(c.name) + '</option>'
+    // 小屏把分类放到拇指够得着的底部标签栏，和桌面侧栏是同一份数据
+    if (el.tabbar) {
+      el.tabbar.innerHTML = data.categories.map(c =>
+        '<button type="button" data-category="' + esc(c.id) + '" class="' + (c.id === ui.activeCategory ? 'active' : '') +
+        '" aria-label="切换到' + esc(c.name) + '" aria-pressed="' + (c.id === ui.activeCategory ? 'true' : 'false') + '">' + esc(c.name) + '</button>'
       ).join('');
-      el.mobileCategory.value = ui.activeCategory;
+      // 分类多到要横向滚动时，把当前分类滚到中间
+      const activeTab = el.tabbar.querySelector('.active');
+      if (activeTab) activeTab.scrollIntoView({ block: 'nearest', inline: 'center' });
     }
   }
 
@@ -680,6 +685,11 @@
   function renderBoard() {
     document.body.classList.toggle('edit-mode', ui.editMode);
     el.editToggle.classList.toggle('active', ui.editMode);
+    if (el.mobileEdit) {
+      el.mobileEdit.classList.toggle('active', ui.editMode);
+      el.mobileEdit.setAttribute('aria-pressed', ui.editMode ? 'true' : 'false');
+      el.mobileEdit.textContent = ui.editMode ? '完成' : '编辑';
+    }
     if (boardPending) {
       el.board.innerHTML = boardSkeleton();
       updateClock();
@@ -702,7 +712,7 @@
         ' style="--cols:' + Number(card.cols || 1) + ';--rows:' + Number(card.rows || 1) + '"' +
         (ui.editMode ? ' draggable="true"' : '') + '>' +
         cardOps(card) + cardMoreButton() + cardInner(card) + '</div>';
-    }).join('');
+    }).join('') + '<button type="button" class="card card--add" data-add-card aria-label="添加卡片"><span aria-hidden="true">＋</span></button>';
     updateClock();
   }
 
@@ -1441,14 +1451,25 @@
       if (!btn) return;
       activateCategory(btn.dataset.category);
     });
-    if (el.mobileCategory) {
-      el.mobileCategory.addEventListener('change', () => activateCategory(el.mobileCategory.value));
+    if (el.tabbar) {
+      el.tabbar.addEventListener('click', event => {
+        const btn = event.target.closest('[data-category]');
+        if (!btn) return;
+        activateCategory(btn.dataset.category);
+        // 切分类回到顶部，手机上不会停在上一个分类的滚动位置
+        if (el.boardScroll) el.boardScroll.scrollTop = 0;
+      });
     }
+    if (el.mobileEdit) el.mobileEdit.addEventListener('click', toggleEditMode);
     document.querySelectorAll('[data-nav="home"]').forEach(btn => {
       btn.addEventListener('click', () => activateCategory('home'));
     });
 
     el.board.addEventListener('click', event => {
+      if (event.target.closest('[data-add-card]')) {
+        openCardDialog();
+        return;
+      }
       const moreBtn = event.target.closest('[data-more]');
       if (moreBtn) {
         const cardEl = moreBtn.closest('.card');
@@ -1498,6 +1519,7 @@
 
     // 右键：卡片菜单；在文件夹的某个应用上右键则只针对那一个链接
     el.board.addEventListener('contextmenu', event => {
+      if (event.target.closest('[data-add-card]')) return;
       const cardEl = event.target.closest('.card');
       if (!cardEl) return;
       event.preventDefault();
@@ -1514,6 +1536,7 @@
     let longPressOpened = false;
     el.board.addEventListener('pointerdown', event => {
       if (event.pointerType === 'mouse') return;
+      if (event.target.closest('[data-add-card]')) return;
       const cardEl = event.target.closest('.card');
       if (!cardEl) return;
       longPressOpened = false;

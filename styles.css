@@ -172,21 +172,19 @@ body.style-dusk .wallpaper {
 .category-nav button:hover { color: #fff; transform: translateX(2px); }
 .category-nav button.active { color: #fff; font-weight: 600; }
 
-/* 小屏分类入口：侧边分类栏隐藏时显示 */
-.mobile-category { display: none; }
-.mobile-category select {
-  width: min(260px, 100%);
-  height: 30px;
-  padding: 0 8px;
-  border: 1px solid rgba(255, 255, 255, .5);
-  border-radius: 8px;
-  color: #fff;
-  background: rgba(18, 38, 25, .66);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  font-size: 12px;
+/* 小屏专属：底部标签栏 / 顶部编辑按钮 / 网格末尾的添加格（桌面不显示） */
+.tabbar, .mobile-edit { display: none; }
+.card--add {
+  display: none;
+  place-items: center;
+  border: 1px dashed rgba(255, 255, 255, .5);
+  background: rgba(255, 255, 255, .1);
+  box-shadow: none;
+  color: rgba(255, 255, 255, .92);
+  font-size: 26px;
+  line-height: 1;
+  cursor: pointer;
 }
-.mobile-category select option { color: #20242b; }
 
 /* 搜索 */
 .search {
@@ -299,6 +297,7 @@ body.style-dusk .wallpaper {
   overflow-x: hidden;
   padding: 132px 0 90px;
   scrollbar-width: none;
+  overscroll-behavior: contain;
 }
 .board-scroll::-webkit-scrollbar { display: none; }
 .board {
@@ -728,30 +727,110 @@ body.style-dusk .wallpaper {
   .clock-time { font-size: 14px; margin-top: 18px; }
 }
 @media (max-width: 600px) {
-  :root { --cell: calc((100vw - 64px) / 4); }
-  .dock { left: 8px; top: 70px; width: 38px; padding: 6px 2px; gap: 4px; }
-  .dock-item { width: 30px; height: 30px; }
-  .gear { left: 10px; bottom: calc(14px + env(safe-area-inset-bottom)); }
-  .search { top: 22px; width: calc(100vw - 100px); height: 46px; }
-  .engine-menu { top: 72px; }
-  .mobile-category { top: 74px; left: 56px; right: 12px; }
-  .board { width: calc(100vw - 64px); grid-template-columns: repeat(4, var(--cell)); }
-  .board-scroll { padding-top: 112px; }
-  .card { margin: 2px; border-radius: 9px; }
+  :root { --cell: calc((100vw - 32px) / 2); }
+
+  /* 手机上不要左侧悬浮工具栏和悬浮笔杆：分类在底部，编辑在顶部 */
+  .dock, .edit-fab { display: none; }
+
+  /* 顶部一行：状态（左）＋ 编辑 / 设置（右），搜索框在它下面 */
+  .sync-badge { top: calc(16px + env(safe-area-inset-top)); left: 14px; right: auto; bottom: auto; }
+  .gear {
+    top: calc(13px + env(safe-area-inset-top));
+    right: 12px;
+    left: auto;
+    bottom: auto;
+    width: 36px;
+    height: 36px;
+  }
+  .mobile-edit {
+    display: inline-flex;
+    align-items: center;
+    position: fixed;
+    z-index: 20;
+    top: calc(13px + env(safe-area-inset-top));
+    right: 56px;
+    height: 36px;
+    padding: 0 14px;
+    border: 1px solid rgba(255, 255, 255, .26);
+    border-radius: 999px;
+    background: rgba(18, 38, 25, .5);
+    color: #fff;
+    font-size: 12px;
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+  }
+  .mobile-edit.active { background: rgba(255, 255, 255, .3); font-weight: 600; }
+
+  .search {
+    top: calc(62px + env(safe-area-inset-top));
+    left: 14px;
+    right: 14px;
+    width: auto;
+    transform: none;
+    height: 46px;
+    border-radius: 14px;
+  }
+  .engine-menu { top: calc(116px + env(safe-area-inset-top)); }
+
+  /* 两列大格；宽卡跨两列，高卡跨两行 */
+  .board-scroll { padding: calc(126px + env(safe-area-inset-top)) 0 calc(84px + env(safe-area-inset-bottom)); }
+  .board { width: auto; margin: 0 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: 104px; gap: 8px; }
+  .card { margin: 0; border-radius: 14px; }
+  .card[data-cols="2"], .card[data-cols="4"] { grid-column: span 2; }
+  .card[data-rows="2"] { grid-row: span 2; }
+
   .card--anniversary .anniversary-inner { padding: 14px; }
-  .anniversary-count strong { font-size: 28px; }
+  .anniversary-count strong { font-size: 30px; }
   .anniversary-clock { display: none; }
   .card--promo { padding: 12px; }
   .card--promo h3 { font-size: 13px; }
   .card--promo p { display: none; }
-  .hot-list li { height: 25px; font-size: 10px; }
-  .card--mini h3 { font-size: 12px; }
+  .hot-list li { height: 28px; font-size: 12px; }
+  .card--mini h3 { font-size: 13px; }
   .card--mini p { display: none; }
-  .link-icon { width: 38px; height: 38px; font-size: 14px; }
-  .link-label { font-size: 10px; }
+  .link-icon { width: 44px; height: 44px; font-size: 16px; }
+  .link-label { font-size: 12px; }
+
+  /* 网格末尾的「＋」格：手机上添加卡片的主入口 */
+  .card--add { display: grid; }
+
+  /* 底部分类标签栏：拇指够得着，左右可滑动 */
+  .tabbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    position: fixed;
+    z-index: 18;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding: 8px 12px calc(8px + env(safe-area-inset-bottom));
+    overflow-x: auto;
+    scrollbar-width: none;
+    background: rgba(16, 32, 22, .62);
+    border-top: 1px solid rgba(255, 255, 255, .14);
+    backdrop-filter: blur(16px) saturate(1.1);
+    -webkit-backdrop-filter: blur(16px) saturate(1.1);
+  }
+  .tabbar::-webkit-scrollbar { display: none; }
+  .tabbar button {
+    flex: 0 0 auto;
+    min-height: 44px;
+    padding: 0 16px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    background: transparent;
+    color: rgba(255, 255, 255, .72);
+    font-size: 14px;
+    white-space: nowrap;
+  }
+  .tabbar button.active { color: #fff; font-weight: 600; background: rgba(255, 255, 255, .2); border-color: rgba(255, 255, 255, .28); }
+
   .grid2 { grid-template-columns: 1fr; }
   .modal { padding: 18px; max-height: 92dvh; }
-  .edit-fab { right: 14px; bottom: calc(16px + env(safe-area-inset-bottom)); width: 40px; height: 40px; }
+  /* iOS 聚焦 16px 以下的输入框会自动放大页面，弹窗里统一到 16px */
+  .field input, .field select, .field textarea { font-size: 16px; }
+
   /* 手机上右键菜单改成底部抽屉，拇指够得着，点击区域一律 44px */
   .context-menu {
     left: 8px;
@@ -768,10 +847,10 @@ body.style-dusk .wallpaper {
   .menu-title { padding: 6px 10px 10px; font-size: 12px; }
   /* 编辑模式的卡片操作按钮也要能点中 */
   .card-ops button { width: 26px; height: 26px; font-size: 14px; }
-  /* 右上角让给搜索框：状态角标改到右下、笔杆上面 */
-  .sync-badge { top: auto; right: 14px; bottom: calc(66px + env(safe-area-inset-bottom)); }
   .card-more { width: 30px; height: 30px; font-size: 16px; }
-  /* 菜单打开时提示改到顶部，不要盖住底部抽屉 */
+
+  /* 提示浮在底栏上面，别压住分类 */
+  .toast { bottom: calc(88px + env(safe-area-inset-bottom)); }
   .toast.above-menu { bottom: auto; top: calc(12px + env(safe-area-inset-top)); transform: translate(-50%, -12px); }
   .toast.above-menu.show { transform: translate(-50%, 0); }
 }
