@@ -250,22 +250,28 @@ function assertNoStore(response) {
   assert.equal(response.headers.get('Cache-Control'), 'no-store', '所有响应都必须带 no-store');
 }
 
+// 会话只在 Set-Cookie 里下发，这里取出来供后续请求带上（浏览器就是这么做的）
+function sessionFrom(response) {
+  const header = response.headers.get('Set-Cookie') || '';
+  const matched = header.match(/^nav_session=([^;]*)/);
+  return matched ? decodeURIComponent(matched[1]) : '';
+}
+
 async function api(env, path, options = {}) {
   const {
     method = 'GET',
     body,
     rawBody,
     headers = {},
-    token,
-    cookie
+    token
   } = options;
   const finalHeaders = { ...headers };
   const hasContentType = Object.keys(finalHeaders).some(name => name.toLowerCase() === 'content-type');
   if ((body !== undefined || rawBody !== undefined) && !hasContentType) {
     finalHeaders['Content-Type'] = 'application/json';
   }
-  if (token) finalHeaders.Authorization = `Bearer ${token}`;
-  if (cookie) finalHeaders.Cookie = `nav_session=${encodeURIComponent(cookie)}`;
+  // token 参数就是会话 Cookie 的值：接口只认这一条通道
+  if (token) finalHeaders.Cookie = `nav_session=${encodeURIComponent(token)}`;
 
   const payload = rawBody !== undefined ? rawBody : (body === undefined ? undefined : JSON.stringify(body));
   const request = new Request(`https://api.example${path}`, {
@@ -282,7 +288,12 @@ async function api(env, path, options = {}) {
 }
 
 function login(env, password = TEST_PASSWORD, options = {}) {
-  return api(env, '/api/login', { method: 'POST', body: { password }, ...options });
+  return api(env, '/api/login', { method: 'POST', body: { password }, ...options }).then(result => {
+    // 把 Set-Cookie 里的会话值挂到返回值上，后续请求当 Cookie 用
+    const token = sessionFrom(result.response);
+    if (result.data && typeof result.data === 'object') result.data.token = token;
+    return { ...result, token };
+  });
 }
 
 // 用可控时钟断言每次写操作都刷新了 updated_at
@@ -344,35 +355,40 @@ test('OPTIONS 预检无需认证直接 204，无 Origin 的非浏览器写请求
   assert.equal(afterLogout.status, 401, '吊销后的 token 不能再读也不能再写');
 });
 
-test('PBKDF2 新格式登录成功：返回 token，库中只保存 token 哈希，不再下发 Cookie', async () => {
+test('登录只用 HttpOnly Cookie 下发会话（30 天），响应体里没有 token', async () => {
   const env = makeEnv({ passwordHash: HASH_PBKDF2 });
   const before = Date.now();
-  const { status, data, response } = await login(env);
+  const raw = await api(env, '/api/login', { method: 'POST', body: { password: TEST_PASSWORD } });
   const after = Date.now();
-  assert.equal(status, 200);
-  assert.equal(data.ok, true);
-  assert.equal(typeof data.token, 'string');
-  assert.ok(data.token.length >= 32);
-  assert.ok(data.expiresAt >= before + 24 * 60 * 60 * 1000);
-  assert.ok(data.expiresAt <= after + 24 * 60 * 60 * 1000);
-  // 唯一凭据是 Bearer token；再发 Cookie 就会重新出现「读得到、写不了」的双通道
-  assert.equal(response.headers.get('Set-Cookie'), null);
+  assert.equal(raw.status, 200);
+  assert.equal(raw.data.ok, true);
+  assert.equal('token' in raw.data, false, '会话不能出现在响应体里');
+  assert.ok(raw.data.expiresAt >= before + 30 * 24 * 60 * 60 * 1000);
+  assert.ok(raw.data.expiresAt <= after + 30 * 24 * 60 * 60 * 1000);
 
-  const stored = env.DB.meta(sessionKey(data.token));
+  const cookie = raw.response.headers.get('Set-Cookie') || '';
+  assert.match(cookie, /^nav_session=/);
+  assert.match(cookie, /HttpOnly/, '脚本不应该能读到会话');
+  assert.match(cookie, /Secure/);
+  assert.match(cookie, /SameSite=None/);
+  assert.match(cookie, /Max-Age=2592000/, '30 天内不用重新登录');
+
+  // Cookie 里的值就是会话 id；库里只存它的哈希
+  const session = sessionFrom(raw.response);
+  assert.ok(session.length >= 32);
+  const stored = env.DB.meta(sessionKey(session));
   assert.ok(stored, '会话应写入 meta 表 session:<sha256(token)>');
-  assert.deepEqual(JSON.parse(stored.value), { exp: data.expiresAt });
-  assert.equal(JSON.stringify([...env.DB.tables.meta.values()]).includes(data.token), false, '明文 token 不得入库');
+  assert.deepEqual(JSON.parse(stored.value), { exp: raw.data.expiresAt });
+  assert.equal(JSON.stringify([...env.DB.tables.meta.values()]).includes(session), false, '明文 token 不得入库');
 });
 
-test('Cookie 不再是凭据：只带 Cookie 的请求返回 401', async () => {
+test('只有 Cookie 一条通道：Authorization: Bearer 不再被接受', async () => {
   const env = makeEnv();
-  const { data } = await login(env);
-  const read = await api(env, '/api/state', { cookie: data.token });
-  assert.equal(read.status, 401, 'GET 只读也不再认 Cookie');
-  const write = await api(env, '/api/state', {
-    method: 'PUT', body: { engine: 'bing', cards: [], hotSearch: [] }, cookie: data.token
-  });
-  assert.equal(write.status, 401, '写接口本来就不认 Cookie');
+  const { token } = await login(env);
+  const withBearer = await api(env, '/api/state', { headers: { Authorization: 'Bearer ' + token } });
+  assert.equal(withBearer.status, 401, 'Bearer 通道已删除，避免两条规则不一致');
+  const withCookie = await api(env, '/api/state', { token });
+  assert.equal(withCookie.status, 200, 'Cookie 读写都认');
 });
 
 test('旧版 salt:sha256 格式密码哈希仍可登录', async () => {

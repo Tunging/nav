@@ -4,7 +4,6 @@
   const DATA_KEY = 'wetab-nav:data:v1';
   const UI_KEY = 'wetab-nav:ui:v1';
   const API_STORAGE_KEY = 'wetab-nav:api:v1';
-  const TOKEN_STORAGE_KEY = 'wetab-nav:session-token:v1';
   const DIRTY_KEY = 'wetab-nav:dirty:v1';
   const DEFAULT_API_BASE = 'https://api.dvwwork.xyz';
   const LEGACY_API_BASE = 'https://nav-api.nav-dvw.workers.dev';
@@ -299,41 +298,32 @@
   }
 
   function loadApi() {
-    const base = { baseUrl: DEFAULT_API_BASE, authed: false, token: '', lastError: '' };
+    const base = { baseUrl: DEFAULT_API_BASE, authed: false, lastError: '' };
     try {
       const saved = JSON.parse(storageGet(API_STORAGE_KEY) || '{}');
-      // 只恢复 API 地址；登录态一律由服务端校验，token 只放会话级存储
-      return {
-        ...base,
-        baseUrl: normalizeApiBase(saved.baseUrl),
-        token: sessionStorage.getItem(TOKEN_STORAGE_KEY) || ''
-      };
+      // 登录态完全由服务端的 Cookie 决定，这里只记住 API 地址
+      return { ...base, baseUrl: normalizeApiBase(saved.baseUrl) };
     } catch (_) {
       return base;
     }
   }
 
   function saveApi() {
-    // 不把 authed / token / lastError 写入 localStorage：
-    // 刷新页面后一律重新校验，避免"显示已登录但实际失效"的残留状态
+    // 不把 authed / lastError 写入 localStorage：
+    // 刷新页面后一律重新校验，避免「显示已登录但实际失效」的残留状态
     try {
       storageSet(API_STORAGE_KEY, JSON.stringify({ baseUrl: api.baseUrl }));
-      if (api.token) sessionStorage.setItem(TOKEN_STORAGE_KEY, api.token);
-      else sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     } catch (_) { /* 存储被禁用时仅保留内存态 */ }
   }
 
   function setAuthed(next) {
     api.authed = next;
-    if (!next) {
-      api.token = '';
-      api.lastError = '';
-    }
+    if (!next) api.lastError = '';
     saveApi();
     updateApiStatus();
   }
 
-  // 换服务地址即换凭据归属，必须清掉旧地址的 token，避免把凭证发给陌生服务
+  // 换服务地址即换凭据归属：旧地址的会话 Cookie 不属于新地址，登录态一律重来
   function setApiBase(next) {
     const value = String(next || '').trim();
     if (value === api.baseUrl) return;
@@ -360,11 +350,11 @@
     const headers = { ...(opts.headers || {}) };
     // 只有带 body 时才发 Content-Type：GET 保持简单请求，省掉一次 CORS 预检
     if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
-    if (api.token) headers.Authorization = 'Bearer ' + api.token;
-    // 不带 Cookie：服务端只认 Bearer，带上凭据只会让「看起来已登录」的假象回归
+    // 凭据只存在 HttpOnly Cookie 里，脚本拿不到也不需要拿
     const response = await fetch(api.baseUrl.replace(/\/$/, '') + path, {
       method: opts.method || 'GET',
       headers,
+      credentials: 'include',
       body: opts.body === undefined ? undefined : JSON.stringify(opts.body)
     });
     // 登录接口的 401 只是密码错误，不能清掉当前已有效的 token
@@ -713,7 +703,7 @@
       '<button type="button" class="btn" data-api="push">保存到 D1</button>' +
       '<button type="button" class="btn" data-api="logout">退出登录</button>' +
       '</div>' +
-      '<p class="hint">登录使用 Bearer Token / Cookie，密码不会写入浏览器。登录后本地改动会自动保存到 D1。</p>' +
+      '<p class="hint">登录凭据只存在浏览器的 HttpOnly Cookie 里（30 天有效），密码不会写入浏览器。登录后本地改动会自动保存到 D1。</p>' +
       '</div>' +
       '<div class="section"><h3>数据备份</h3>' +
       '<div class="actions">' +
@@ -801,10 +791,8 @@
           if (btn.dataset.api === 'login') {
             if (!api.baseUrl) throw new Error('请先填写 Worker API 地址');
             if (!password) throw new Error('请输入管理员密码');
-            const result = await apiFetch('/api/login', { method: 'POST', body: { password } });
-            // token 先落会话存储，只有 loadFromApi 返回 true 才认定登录成功
-            api.token = result.token || '';
-            saveApi();
+            // 登录成功时服务端下发 HttpOnly Cookie，脚本拿不到也不需要保存任何凭据
+            await apiFetch('/api/login', { method: 'POST', body: { password } });
             form.elements.adminPassword.value = '';
             const loaded = await loadFromApi(false);
             if (!loaded) {
@@ -1416,17 +1404,19 @@
   }
 
   function init() {
-    let hasLocalData = false;
-    try { hasLocalData = Boolean(localStorage.getItem(DATA_KEY)); } catch (_) { /* 存储被禁用时用默认数据 */ }
-    if (!hasLocalData) saveData({ skipApi: true, markDirty: false });
     renderAll();
     initEvents();
     updateClock();
     setInterval(updateClock, 30000);
-    // 只认 Bearer token：没有 token 就不发注定 401 的请求，界面老老实实显示未登录
-    if (api.baseUrl && api.token) {
+    // 会话在 HttpOnly Cookie 里，浏览器会一直带着：
+    // 打开页面就先静默拉一次，成功就是最新 D1 数据，401 则老老实实显示本地缓存或演示数据。
+    // 本地有未同步改动时跳过自动拉取，别在页面加载时弹确认框把它盖掉。
+    if (api.baseUrl && !dataDirty) {
       loadFromApi(false).then(ok => {
-        api.authed = Boolean(ok && api.token);
+        api.authed = Boolean(ok);
+        if (!ok && !storageGet(DATA_KEY)) {
+          api.lastError = '未登录：当前显示的是演示数据，登录后会自动从 D1 加载';
+        }
         saveApi();
         updateApiStatus();
       });

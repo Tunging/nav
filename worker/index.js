@@ -1,7 +1,7 @@
 const SETTINGS_KEYS = ['engine', 'wallpaper', 'anniversary', 'weather', 'categories', 'version'];
 const CARD_BASE_KEYS = ['id', 'category', 'type', 'title', 'subtitle', 'url', 'mark', 'color', 'cols', 'rows', 'sort_order'];
-// 会话有效期 24 小时；服务端按 token 哈希存储，可随时吊销
-const SESSION_MAX_AGE = 24 * 60 * 60;
+// 会话有效期 30 天；服务端按 token 哈希存储，可随时吊销
+const SESSION_MAX_AGE = 30 * 24 * 60 * 60;
 // 复用现有 meta 表存放会话，避免线上 D1 额外迁移表结构
 const SESSION_PREFIX = 'session:';
 // 请求体上限 1MB；超出后直接返回 413
@@ -30,6 +30,7 @@ function corsHeaders(request, env) {
   const allowed = String(env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
   if (origin && allowed.includes(origin)) {
     headers['Access-Control-Allow-Origin'] = origin;
+    headers['Access-Control-Allow-Credentials'] = 'true';
     headers['Access-Control-Allow-Methods'] = 'GET,PUT,POST,OPTIONS';
     headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization';
   }
@@ -266,16 +267,29 @@ function clearLoginFailures(ip) {
   loginFailures.delete(ip);
 }
 
-function getBearer(request) {
-  const header = request.headers.get('Authorization') || '';
-  return header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+function getCookie(request, name) {
+  const header = request.headers.get('Cookie') || '';
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx < 0) continue;
+    if (part.slice(0, idx).trim() !== name) continue;
+    try { return decodeURIComponent(part.slice(idx + 1).trim()); } catch (_) { return ''; }
+  }
+  return '';
 }
 
-// 唯一凭据是 Bearer token（浏览器里存在 sessionStorage，关掉标签页就失效）。
-// 以前还有一条 Cookie 通道：读接口认 Cookie、写接口只认 Bearer，
-// 结果新标签页靠 Cookie 拉到数据、界面显示"已登录"，第一次保存就 401。整条删掉。
+function sessionCookie(token, request, maxAge) {
+  // 同一注册域名下的 nav. → api. 属于同站请求，Secure + SameSite 就能带上；
+  // Safari 对同站子资源的 None 也不拦，两种域名都能用。
+  const isHttps = request.url.startsWith('https:');
+  const sameSite = isHttps ? 'SameSite=None; Secure' : 'SameSite=Lax';
+  return 'nav_session=' + encodeURIComponent(token) + '; Path=/; HttpOnly; ' + sameSite + '; Max-Age=' + maxAge;
+}
+
+// 只有一种凭据：HttpOnly Cookie。浏览器负责保存与续期（30 天），
+// 不需要把 token 交给页面脚本，也不会再出现“读得到、写不了”的分裂状态。
 async function requireAuth(request, env) {
-  return verifySession(getBearer(request), env);
+  return verifySession(getCookie(request, 'nav_session'), env);
 }
 
 function rowToCard(row) {
@@ -448,15 +462,19 @@ async function handleApi(request, env) {
     }
     clearLoginFailures(clientIp);
     const { token, exp } = await createSession(env);
-    return json({ ok: true, expiresAt: exp, token }, 200, request, env);
+    return json({ ok: true, expiresAt: exp }, 200, request, env, {
+      'Set-Cookie': sessionCookie(token, request, SESSION_MAX_AGE)
+    });
   }
 
   if (path === '/api/logout' && method === 'POST') {
-    await revokeSession(getBearer(request), env);
-    return json({ ok: true }, 200, request, env);
+    await revokeSession(getCookie(request, 'nav_session'), env);
+    return json({ ok: true }, 200, request, env, {
+      'Set-Cookie': sessionCookie('', request, 0)
+    });
   }
 
-  // 除了登录和登出，所有读写都要 Bearer 会话
+  // 除了登录和登出，所有读写都要有效的会话 Cookie
   if (!(await requireAuth(request, env))) {
     return json({ error: '未登录或登录已过期' }, 401, request, env);
   }
