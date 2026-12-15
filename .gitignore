@@ -2,3 +2,5 @@
 node_modules/
 .wrangler/
 .workbuddy/
+.DS_Store
+.nav-site-dist/

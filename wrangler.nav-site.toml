@@ -1,0 +1,10 @@
+# 导航站静态前端：部署到 Cloudflare（新版 Pages / Workers）
+name = "nav-site"
+account_id = "4c947e1c1f021d1b0a814279f2fea1eb"
+compatibility_date = "2026-12-15"
+
+# 静态资源：仓库根目录的 index.html / styles.css / app.js
+assets = { directory = ".nav-site-dist" }
+
+# 自定义域名（zone 现已 active）
+route = { pattern = "nav.dvwwork.xyz/*", zone_id = "249de7a4fdd2bc2e1593c45bcc5c11c3" }

@@ -2,7 +2,7 @@
 
 ## 项目说明
 
-本项目是一个可自托管的导航站：根目录是纯静态前端（HTML/CSS/JS），`worker/` 是 Cloudflare Worker + D1 提供的配置与卡片数据 API，管理员登录后的数据修改都写入 D1。静态站可直接托管在 GitHub Pages（仓库中的 `CNAME` 对应 `nav.dvwwork.xyz`），API 部署在 Cloudflare Workers。运行时不依赖 npm 包。
+本项目是一个可自托管的导航站：根目录是纯静态前端（HTML/CSS/JS），`worker/` 是 Cloudflare Worker + D1 提供的配置与卡片数据 API，管理员登录后的数据修改都写入 D1。静态站已迁到 Cloudflare Pages / Workers（新版 Pages），绑定 `nav.dvwwork.xyz`；API 部署在 Cloudflare Workers，域名 `api.dvwwork.xyz`。运行时不依赖 npm 包。
 
 ## 目录结构
 
@@ -169,7 +169,14 @@ npx wrangler d1 migrations apply nav-db --remote --env production
 npm run deploy
 ```
 
-4. 静态站：提交并推送到 GitHub Pages 所用分支，保留 `CNAME` 与 `.nojekyll`。确认线上设置页里的 API 地址为自定义域名 `https://api.dvwwork.xyz`（浏览器会自动迁移旧的 `workers.dev` 地址）；`workers.dev` 域名在部分网络下 DNS 异常，不再作为默认地址。
+4. 静态站（2026-12-15 起走 Cloudflare）：改动 `index.html` / `styles.css` / `app.js` 后，先同步到干净目录再部署：
+
+   ```bash
+   cp index.html styles.css app.js .nav-site-dist/
+   wrangler deploy -c wrangler.nav-site.toml
+   ```
+
+   `.nav-site-dist/.assetsignore` 只放行这三个文件，避免把 `.git` 传上去。`wrangler.nav-site.toml` 已把 `nav.dvwwork.xyz/*` 绑到 `nav-site` Worker，证书由 Cloudflare 自动签发。确认线上设置页里的 API 地址为 `https://api.dvwwork.xyz`；`workers.dev` 域名在部分网络下 DNS 异常，不再作为默认地址。
 
 ## 安全提示
 
@@ -206,7 +213,7 @@ npm run check
 npm run deploy
 ```
 
-回滚静态前端：`git revert <提交 SHA>` 后推送到 Pages 分支即可；数据库结构回滚只能依赖备份恢复，不能通过代码 revert 完成。
+回滚静态前端：`git revert <提交 SHA>`，把三个静态文件同步到 `.nav-site-dist/` 后用 `wrangler deploy -c wrangler.nav-site.toml` 重新部署；数据库结构回滚只能依赖备份恢复，不能通过代码 revert 完成。
 
 ## 数据同步与清理
 
@@ -229,3 +236,10 @@ npm run deploy
 - 开发库 `database_id` 已指向独立开发库，新建环境时仍需按上面步骤重新创建并填写。
 - 旧版「盐 + SHA-256」哈希仍被兼容，存量环境可逐步迁移到 PBKDF2；新环境一律使用 `scripts/hash-password.mjs` 生成的 PBKDF2 哈希。
 - 整包写入是「最后写入者赢」加版本校验；两人同时改同一份数据时，后提交的一方会被拦下来拉取，不会自动合并。
+
+
+## 当前线上形态（2026-12-15）
+
+线上 `https://nav.dvwwork.xyz` 已替换为 **wetab.link 视觉复刻版**（静态单页，无 D1 依赖），源码在 `wetab-clone/`，部署目录仍是 `.nav-site-dist/`。原 D1 导航站的前端源码（`index.html / styles.css / app.js`）保留在仓库根，未被删除；要回滚就把这三个文件复制到 `.nav-site-dist/` 后重新 `wrangler deploy -c wrangler.nav-site.toml`。
+
+复刻页数据与图标来自 2026-12-15 用 REA 抓取的 wetab.link 渲染结果与接口响应（热搜、侧栏、图标），仅作本机演示。
