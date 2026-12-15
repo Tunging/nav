@@ -35,6 +35,12 @@ CREATE TABLE IF NOT EXISTS meta (
   value TEXT NOT NULL
 );
 
--- meta 中的 session:<token哈希> 行用于登录会话，value 为 {"exp": 过期毫秒时间戳}；
--- 登出会删除对应行，无需单独建表或迁移。
-INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '1');
+-- 湿塔复刻版状态文档：id 固定为 'default'，data 为 {"cards":[...],"sites":[...]} 的 JSON。
+-- 登录会话不再存入 D1（已改为 HMAC 签名的无状态 Cookie）。
+CREATE TABLE IF NOT EXISTS clone_state (
+  id TEXT PRIMARY KEY,
+  data TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '2');

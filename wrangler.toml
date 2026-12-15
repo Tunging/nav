@@ -25,6 +25,8 @@ ALLOWED_ORIGINS = "http://localhost:8766,http://127.0.0.1:8766"
 # 生产环境：沿用现有线上 Worker 名称、D1 数据库与域名白名单。
 [env.production]
 name = "nav-api"
+# 生产只走自定义域名，不再暴露 workers.dev 入口。
+workers_dev = false
 
 # 使用自有域名，避开部分网络对 workers.dev 的 DNS 污染
 route = { pattern = "api.dvwwork.xyz/*", zone_id = "249de7a4fdd2bc2e1593c45bcc5c11c3" }
@@ -35,4 +37,5 @@ database_name = "nav-db"
 database_id = "dc092882-5d08-487d-a6b3-403a0cbf9ced"
 
 [env.production.vars]
-ALLOWED_ORIGINS = "https://nav.dvwwork.xyz,https://tunging.github.io,http://127.0.0.1:8766,http://localhost:8766"
+# 生产白名单不包含 localhost，避免本机任意网页拿到带凭据的跨域访问。
+ALLOWED_ORIGINS = "https://nav.dvwwork.xyz,https://tunging.github.io"

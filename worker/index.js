@@ -1,9 +1,14 @@
 const SETTINGS_KEYS = ['engine', 'wallpaper', 'anniversary', 'weather', 'categories', 'version'];
 const CARD_BASE_KEYS = ['id', 'category', 'type', 'title', 'subtitle', 'url', 'mark', 'color', 'cols', 'rows', 'sort_order'];
-// 会话有效期 30 天；服务端按 token 哈希存储，可随时吊销
+// 无状态会话：HMAC-SHA256 签名 Cookie，有效期 30 天，不再写入 D1
 const SESSION_MAX_AGE = 30 * 24 * 60 * 60;
-// 复用现有 meta 表存放会话，避免线上 D1 额外迁移表结构
-const SESSION_PREFIX = 'session:';
+const MIN_SESSION_SECRET_LENGTH = 32;
+// 湿塔复刻版状态文档：单个 id='default' 的 JSON 行，带乐观锁版本
+const CLONE_STATE_ID = 'default';
+const MAX_CLONE_CARDS = 500;
+const MAX_CLONE_SITES = 200;
+const MAX_CLONE_FOLDER_ITEMS = 100;
+const MAX_CLONE_TEXT = 1000;
 // 请求体上限 1MB；超出后直接返回 413
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_CARDS = 500;
@@ -18,9 +23,10 @@ const LOGIN_MAX_TRACKED = 1000;
 const loginFailures = new Map();
 
 class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, extra) {
     super(message);
     this.status = status;
+    this.extra = extra;
   }
 }
 
@@ -118,6 +124,31 @@ function b64urlEncode(bytes) {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+function b64urlEncodeString(text) {
+  return b64urlEncode(new TextEncoder().encode(String(text)));
+}
+
+function b64urlDecode(text) {
+  if (!/^[A-Za-z0-9_-]*$/.test(text)) throw new Error('非法 base64url 字符串');
+  const padded = text.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (text.length % 4)) % 4);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+async function hmacSha256B64Url(text, secret) {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(String(secret)),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const signature = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(String(text)));
+  return b64urlEncode(new Uint8Array(signature));
+}
+
 // 新格式：pbkdf2$<iterations>$<saltHex>$<hashHex>；旧格式 salt:hash 继续兼容
 async function verifyPassword(input, stored) {
   if (!stored || typeof stored !== 'string') return false;
@@ -161,80 +192,42 @@ async function verifyPassword(input, stored) {
   }
 }
 
-async function sha256Hex(text) {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(text)));
-  return bytesToHex(new Uint8Array(digest));
+function getSessionSecret(env) {
+  const secret = env.SESSION_SECRET;
+  if (typeof secret !== 'string' || secret.length < MIN_SESSION_SECRET_LENGTH) {
+    throw new HttpError(500, '服务端未配置 SESSION_SECRET（至少 ' + MIN_SESSION_SECRET_LENGTH + ' 个字符）');
+  }
+  return secret;
 }
 
-function randomToken() {
-  const bytes = new Uint8Array(32);
-  crypto.getRandomValues(bytes);
-  return b64urlEncode(bytes);
-}
-
-// 新建会话：库里只存 token 哈希和过期时间，明文只返回给客户端一次
+// 无状态会话：payload 为 base64url(JSON{ sub, iat, exp })，签名部分是 HMAC-SHA256(payload)。
+// D1 不再保存任何会话行；吊销全部会话只需轮换 SESSION_SECRET 或修改管理员密码哈希。
 async function createSession(env) {
-  const token = randomToken();
-  const exp = Date.now() + SESSION_MAX_AGE * 1000;
-  await env.DB.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)')
-    .bind(SESSION_PREFIX + await sha256Hex(token), JSON.stringify({ exp })).run();
-  // 登录成功时批量清理已过期会话，避免 meta 表无限增长
-  await pruneExpiredSessions(env);
-  return { token, exp };
-}
-
-// 会话相关的 D1 调用异常必须向上抛 503：降级为 false 会让前端误清除登录态，
-// 监控也看不到数据库故障。真实原因写日志，客户端只看到固定文案。
-async function sessionDbCall(operation) {
-  try {
-    return await operation();
-  } catch (error) {
-    console.error('会话数据库操作失败', error);
-    throw new HttpError(503, '数据库暂时不可用');
-  }
-}
-
-// 校验会话：按哈希查库，命中且未过期才通过；发现过期立即删除该行
-async function verifySession(token, env) {
-  if (!token || !env.DB) return false;
-  const key = SESSION_PREFIX + await sha256Hex(token);
-  const row = await sessionDbCall(() =>
-    env.DB.prepare('SELECT value FROM meta WHERE key=?').bind(key).first());
-  if (!row) return false;
-  let valid = false;
-  try {
-    const { exp } = JSON.parse(row.value);
-    valid = Number.isFinite(exp) && Date.now() <= exp;
-  } catch (_) { /* 畸形记录按过期处理 */ }
-  if (valid) return true;
-  // 过期或畸形记录的清理失败同样属于数据库不可用，不能静默当作未登录
-  await sessionDbCall(() => env.DB.prepare('DELETE FROM meta WHERE key=?').bind(key).run());
-  return false;
-}
-
-// 一次扫描并清理所有过期会话行，逐行检查避免误删正常会话
-async function pruneExpiredSessions(env) {
-  if (!env.DB) return;
-  const rows = await sessionDbCall(() =>
-    env.DB.prepare('SELECT key, value FROM meta WHERE key LIKE ?').bind(SESSION_PREFIX + '%').all());
+  const secret = getSessionSecret(env);
   const now = Date.now();
-  const expired = [];
-  for (const row of rows.results || []) {
-    try {
-      const { exp } = JSON.parse(row.value);
-      if (!Number.isFinite(exp) || exp <= now) expired.push(row.key);
-    } catch (_) {
-      expired.push(row.key);
-    }
-  }
-  for (const key of expired) {
-    await sessionDbCall(() => env.DB.prepare('DELETE FROM meta WHERE key=?').bind(key).run());
-  }
+  const exp = now + SESSION_MAX_AGE * 1000;
+  const payload = b64urlEncodeString(JSON.stringify({ sub: 'admin', iat: now, exp }));
+  const signature = await hmacSha256B64Url(payload, secret);
+  return { token: payload + '.' + signature, exp };
 }
 
-async function revokeSession(token, env) {
-  if (!token || !env.DB) return;
-  await env.DB.prepare('DELETE FROM meta WHERE key=?').bind(SESSION_PREFIX + await sha256Hex(token)).run();
+async function verifySession(token, env) {
+  const secret = getSessionSecret(env);
+  if (!token || typeof token !== 'string') return false;
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [payload, signature] = parts;
+  if (!/^[A-Za-z0-9_-]+$/.test(payload) || !/^[A-Za-z0-9_-]+$/.test(signature)) return false;
+  const expected = await hmacSha256B64Url(payload, secret);
+  if (!timingSafeEqual(signature, expected)) return false;
+  let claims;
+  try {
+    claims = JSON.parse(new TextDecoder().decode(b64urlDecode(payload)));
+  } catch (_) {
+    return false;
+  }
+  if (!claims || typeof claims !== 'object' || claims.sub !== 'admin') return false;
+  return Number.isFinite(claims.exp) && Date.now() <= claims.exp;
 }
 
 // 单实例内存计数：换一个边缘节点就重新计数，作用是抬高暴力破解成本，不是硬墙。
@@ -426,7 +419,8 @@ async function replaceState(env, state, now) {
   return { ok: true, updatedAt: now };
 }
 
-// 热搜代理：百度这个接口不带 CORS，浏览器直连会被拦；在边缘抓一次，缓存 10 分钟
+// 热搜代理：百度这个接口不带 CORS，浏览器直连会被拦；在边缘抓一次，缓存 10 分钟。
+// 缓存只存上游 JSON，不存 CORS 头：否则首个请求的 Origin 会被固化并复用到其他白名单来源。
 async function hotBoard(request, env) {
   const cache = caches.default;
   const cacheKey = new Request(new URL('/api/widget/hot', new URL(request.url).origin).toString(), { method: 'GET' });
@@ -435,49 +429,198 @@ async function hotBoard(request, env) {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'public, max-age=600'
   };
+  let payload = null;
   const hit = await cache.match(cacheKey);
-  if (hit) return new Response(hit.body, { status: 200, headers });
-
-  const items = [];
-  try {
-    const upstream = await fetch('https://top.baidu.com/api/board?platform=wise&tab=realtime', {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36',
-        Referer: 'https://top.baidu.com/board?tab=realtime'
-      }
-    });
-    if (upstream.ok) {
-      const payload = await upstream.json();
-      const seen = new Set();
-      // 结构随版本变过几次：递归找带 word 的节点，别写死层级
-      const walk = node => {
-        if (Array.isArray(node)) { node.forEach(walk); return; }
-        if (!node || typeof node !== 'object') return;
-        if (typeof node.word === 'string' && node.word.trim()) {
-          const title = node.word.trim();
-          if (!seen.has(title) && items.length < 10) {
-            seen.add(title);
-            items.push({
-              title,
-              url: typeof node.url === 'string' && /^https?:\/\//.test(node.url)
-                ? node.url
-                : 'https://www.baidu.com/s?wd=' + encodeURIComponent(title)
-            });
-          }
-          return;
-        }
-        Object.values(node).forEach(walk);
-      };
-      walk(payload && payload.data && payload.data.cards);
-    }
-  } catch (error) {
-    console.error('热搜抓取失败', error);
+  if (hit) {
+    try { payload = await hit.json(); } catch (_) { payload = null; }
   }
 
-  const response = new Response(JSON.stringify({ items, updatedAt: Date.now() }), { status: 200, headers });
-  // 空结果不写缓存，下次请求还能再试
-  if (items.length) await cache.put(cacheKey, response.clone());
-  return response;
+  if (!payload) {
+    const items = [];
+    try {
+      const upstream = await fetch('https://top.baidu.com/api/board?platform=wise&tab=realtime', {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36',
+          Referer: 'https://top.baidu.com/board?tab=realtime'
+        }
+      });
+      if (upstream.ok) {
+        const upstreamPayload = await upstream.json();
+        const seen = new Set();
+        // 结构随版本变过几次：递归找带 word 的节点，别写死层级
+        const walk = node => {
+          if (Array.isArray(node)) { node.forEach(walk); return; }
+          if (!node || typeof node !== 'object') return;
+          if (typeof node.word === 'string' && node.word.trim()) {
+            const title = node.word.trim();
+            if (!seen.has(title) && items.length < 10) {
+              seen.add(title);
+              items.push({
+                title,
+                url: typeof node.url === 'string' && /^https?:\/\//.test(node.url)
+                  ? node.url
+                  : 'https://www.baidu.com/s?wd=' + encodeURIComponent(title)
+              });
+            }
+            return;
+          }
+          Object.values(node).forEach(walk);
+        };
+        walk(upstreamPayload && upstreamPayload.data && upstreamPayload.data.cards);
+      }
+    } catch (error) {
+      console.error('热搜抓取失败', error);
+    }
+    payload = { items, updatedAt: Date.now() };
+    // 空结果不写缓存，下次请求还能再试
+    if (items.length) {
+      await cache.put(cacheKey, new Response(JSON.stringify(payload), {
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'public, max-age=600' }
+      }));
+    }
+  }
+
+  return new Response(JSON.stringify(payload), { status: 200, headers });
+}
+
+function validateCloneText(value, label) {
+  if (value === undefined || value === null) return;
+  if (typeof value !== 'string' || value.length > MAX_CLONE_TEXT) {
+    throw new HttpError(400, label + ' 必须是不超过 ' + MAX_CLONE_TEXT + ' 字符的字符串');
+  }
+}
+
+// 图标只允许 assets 下的文件名（或带 assets/ 前缀）与 http/https URL，
+// 拒绝 javascript:、data: 以及带 ../ 的路径，降低前端直接拼 HTML 带来的注入面。
+function validateCloneAssetRef(value, label) {
+  if (typeof value !== 'string' || !value || value.length > 2048) {
+    throw new HttpError(400, label + ' 必须是合法的资源名或 http/https URL');
+  }
+  if (/^https?:\/\//i.test(value)) {
+    if (!isHttpUrl(value)) throw new HttpError(400, label + ' 仅支持 http/https');
+    return;
+  }
+  if (value.includes('..') || !/^(?:assets\/)?[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value)) {
+    throw new HttpError(400, label + ' 只能是 assets 目录下的文件名或 http/https URL');
+  }
+}
+
+function validateCloneCard(card, index) {
+  const label = '第 ' + (index + 1) + ' 张卡片';
+  if (!card || typeof card !== 'object' || Array.isArray(card)) {
+    throw new HttpError(400, label + '必须是 JSON 对象');
+  }
+  if (typeof card.type !== 'string' || !card.type.trim() || card.type.length > 50) {
+    throw new HttpError(400, label + '缺少合法的 type');
+  }
+  for (const field of ['t', 's', 'name', 'title', 'subtitle', 'cls']) {
+    validateCloneText(card[field], label + '的 ' + field);
+  }
+  if (card.icon !== undefined && card.icon !== null && card.icon !== '') {
+    validateCloneAssetRef(card.icon, label + '的 icon');
+  }
+  if (card.url !== undefined && card.url !== null && card.url !== '') {
+    if (typeof card.url !== 'string' || !isHttpUrl(card.url)) {
+      throw new HttpError(400, label + '的 url 仅支持 http/https');
+    }
+  }
+  if (card.size !== undefined && !['s', 'm', 'l'].includes(card.size)) {
+    throw new HttpError(400, label + '的 size 只能是 s/m/l');
+  }
+  if (card.items !== undefined) {
+    if (!Array.isArray(card.items)) throw new HttpError(400, label + '的 items 必须是数组');
+    if (card.items.length > MAX_CLONE_FOLDER_ITEMS) {
+      throw new HttpError(413, label + '的文件夹条目超过 ' + MAX_CLONE_FOLDER_ITEMS + ' 限制');
+    }
+    card.items.forEach((item, itemIndex) => {
+      const itemLabel = label + '文件夹第 ' + (itemIndex + 1) + ' 项';
+      if (!Array.isArray(item) || item.length !== 3) {
+        throw new HttpError(400, itemLabel + '必须是 [名称, 图标, 链接]');
+      }
+      if (typeof item[0] !== 'string' || !item[0].trim() || item[0].length > MAX_CLONE_TEXT) {
+        throw new HttpError(400, itemLabel + '名称不合法');
+      }
+      validateCloneAssetRef(item[1], itemLabel + '图标');
+      if (typeof item[2] !== 'string' || !isHttpUrl(item[2])) {
+        throw new HttpError(400, itemLabel + '链接仅支持 http/https');
+      }
+    });
+  }
+}
+
+function validateCloneCards(cards) {
+  if (!Array.isArray(cards)) throw new HttpError(400, 'cards 必须是数组');
+  if (cards.length > MAX_CLONE_CARDS) throw new HttpError(413, '卡片数量超过 ' + MAX_CLONE_CARDS + ' 限制');
+  cards.forEach(validateCloneCard);
+  return cards;
+}
+
+function validateCloneSites(sites) {
+  if (!Array.isArray(sites)) throw new HttpError(400, 'sites 必须是数组');
+  if (sites.length > MAX_CLONE_SITES) throw new HttpError(413, '站点数量超过 ' + MAX_CLONE_SITES + ' 限制');
+  sites.forEach((site, index) => {
+    const label = '第 ' + (index + 1) + ' 个站点';
+    if (!Array.isArray(site) || site.length !== 3) {
+      throw new HttpError(400, label + '必须是 [名称, 图标, 链接]');
+    }
+    if (typeof site[0] !== 'string' || !site[0].trim() || site[0].length > 200) {
+      throw new HttpError(400, label + '名称不合法');
+    }
+    validateCloneAssetRef(site[1], label + '图标');
+    if (typeof site[2] !== 'string' || !isHttpUrl(site[2])) {
+      throw new HttpError(400, label + '链接仅支持 http/https');
+    }
+  });
+  return sites;
+}
+
+async function getCloneState(env) {
+  const row = await env.DB.prepare('SELECT data, updated_at FROM clone_state WHERE id=?').bind(CLONE_STATE_ID).first();
+  if (!row) return { exists: false, cards: null, sites: null, updatedAt: 0 };
+  let parsed;
+  try {
+    parsed = JSON.parse(row.data);
+  } catch (_) {
+    throw new HttpError(500, 'D1 中的页面数据已损坏');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new HttpError(500, 'D1 中的页面数据已损坏');
+  }
+  return {
+    exists: true,
+    cards: Array.isArray(parsed.cards) ? parsed.cards : [],
+    sites: Array.isArray(parsed.sites) ? parsed.sites : [],
+    updatedAt: Number(row.updated_at) || 0
+  };
+}
+
+// 整包写入 clone_state 单行；带 baseUpdatedAt 时用单条带守卫的 UPDATE 做原子 CAS，
+// 不会像先查后写那样在并发写入时互相覆盖。不带 baseUpdatedAt 表示明确覆盖/初始化。
+async function saveCloneState(env, body, now) {
+  const cards = validateCloneCards(body.cards === undefined ? [] : body.cards);
+  const sites = validateCloneSites(body.sites === undefined ? [] : body.sites);
+  const data = JSON.stringify({ cards, sites });
+  if (new TextEncoder().encode(data).length > MAX_BODY_BYTES) {
+    throw new HttpError(413, '页面数据超过 1MB 限制');
+  }
+  const base = Number(body.baseUpdatedAt);
+  if (Number.isFinite(base) && base > 0) {
+    const baseValue = Math.trunc(base);
+    const next = Math.max(now, baseValue + 1);
+    const result = await env.DB.prepare('UPDATE clone_state SET data=?, updated_at=? WHERE id=? AND updated_at=?')
+      .bind(data, next, CLONE_STATE_ID, baseValue).run();
+    const changes = Number(result && result.meta && result.meta.changes);
+    if (changes === 1) return { ok: true, updatedAt: next };
+    const row = await env.DB.prepare('SELECT updated_at FROM clone_state WHERE id=?').bind(CLONE_STATE_ID).first();
+    const current = Number(row && row.updated_at) || 0;
+    throw new HttpError(409, '数据已在别处更新，请先拉取最新数据再修改', { updatedAt: current });
+  }
+  const row = await env.DB.prepare('SELECT updated_at FROM clone_state WHERE id=?').bind(CLONE_STATE_ID).first();
+  const current = Number(row && row.updated_at) || 0;
+  const next = Math.max(now, current + 1);
+  await env.DB.prepare('INSERT OR REPLACE INTO clone_state(id, data, updated_at) VALUES(?, ?, ?)')
+    .bind(CLONE_STATE_ID, data, next).run();
+  return { ok: true, updatedAt: next };
 }
 
 async function handleApi(request, env) {
@@ -503,6 +646,8 @@ async function handleApi(request, env) {
     if (!env.ADMIN_PASSWORD_HASH) {
       return json({ error: '服务端未配置 ADMIN_PASSWORD_HASH' }, 500, request, env);
     }
+    // 先验证 SESSION_SECRET 配置，避免密码校验通过后才发现无法签发会话
+    getSessionSecret(env);
     const clientIp = request.headers.get('CF-Connecting-IP') || 'unknown';
     const blockedFor = loginBlockRemaining(clientIp);
     if (blockedFor > 0) {
@@ -527,7 +672,8 @@ async function handleApi(request, env) {
   }
 
   if (path === '/api/logout' && method === 'POST') {
-    await revokeSession(getCookie(request, 'nav_session'), env);
+    // 无状态会话无法在服务端吊销单个 token：清掉浏览器 Cookie，
+    // 令牌本身会随过期时间失效；需要立即失效全部会话时轮换 SESSION_SECRET。
     return json({ ok: true }, 200, request, env, {
       'Set-Cookie': sessionCookie('', request, 0)
     });
@@ -536,6 +682,16 @@ async function handleApi(request, env) {
   // 除了登录和登出，所有读写都要有效的会话 Cookie
   if (!(await requireAuth(request, env))) {
     return json({ error: '未登录或登录已过期' }, 401, request, env);
+  }
+
+  if (path === '/api/clone/state' && method === 'GET') {
+    return json(await getCloneState(env), 200, request, env);
+  }
+
+  if (path === '/api/clone/state' && method === 'PUT') {
+    const body = await readJson(request);
+    const saved = await saveCloneState(env, body, Date.now());
+    return json(saved, 200, request, env);
   }
 
   if (path === '/api/state' && method === 'GET') {
@@ -567,7 +723,7 @@ export default {
       return await handleApi(request, env);
     } catch (error) {
       if (error instanceof HttpError) {
-        return json({ error: error.message }, error.status, request, env);
+        return json({ error: error.message, ...(error.extra || {}) }, error.status, request, env);
       }
       // 主键冲突映射为 409；其他内部错误只返回固定文案，真实原因写入日志
       console.error('API 内部错误', error);

@@ -5,7 +5,7 @@ import worker from '../worker/index.js';
 
 // ===== 内存 D1 mock =====
 // 只实现 Worker 实际用到的 SQL 子集（插入 / 查询 / 删除）；零 npm 依赖，可记录 batch 内容用于原子性断言。
-const PRIMARY_KEY = { cards: 'id', settings: 'key', hot_search: 'id', meta: 'key' };
+const PRIMARY_KEY = { cards: 'id', settings: 'key', hot_search: 'id', meta: 'key', clone_state: 'id' };
 
 function normalizeSql(sql) {
   return String(sql).replace(/\s+/g, ' ').trim();
@@ -103,6 +103,33 @@ class Statement {
       return { rows: [], success: true };
     }
 
+    // UPDATE ... SET ... WHERE ... [AND ...]：带 meta.changes 供乐观锁校验使用
+    const update = sql.match(/^UPDATE\s+(\w+)\s+SET\s+(.+?)\s+WHERE\s+(.+)$/i);
+    if (update) {
+      const map = tables[update[1]];
+      if (!map) throw new Error(`mock D1 未知表: ${update[1]}`);
+      const cursor = { i: 0 };
+      const setParts = update[2].split(',').map(part => part.trim());
+      const setValues = {};
+      for (const part of setParts) {
+        const matched = part.match(/^(\w+)\s*=\s*(.+)$/);
+        if (!matched) throw new Error(`mock D1 不支持的 SET: ${part}`);
+        setValues[matched[1]] = readToken(matched[2], this.params, cursor);
+      }
+      const whereClauses = update[3].split(/\s+AND\s+/i).map(part => parseComparison(part));
+      const conditions = whereClauses.map(where => ({
+        ...where,
+        value: readToken(where.value, this.params, cursor)
+      }));
+      let changes = 0;
+      for (const [key, row] of [...map]) {
+        if (!conditions.every(cond => matchRow(row, cond.column, cond.value, cond.op))) continue;
+        map.set(key, { ...row, ...setValues });
+        changes += 1;
+      }
+      return { rows: [], success: true, meta: { changes } };
+    }
+
     // SELECT：支持投影列、WHERE 与 ORDER BY
     const select = sql.match(/^SELECT\s+(.+?)\s+FROM\s+(\w+)(?:\s+WHERE\s+(.+?))?(?:\s+ORDER BY\s+(.+?))?$/i);
     if (select) {
@@ -161,12 +188,13 @@ class Statement {
 
 class D1Mock {
   constructor() {
-    // 覆盖 Worker 使用的四张表
+    // 覆盖 Worker 使用的五张表
     this.tables = {
       cards: new Map(),
       settings: new Map(),
       hot_search: new Map(),
-      meta: new Map()
+      meta: new Map(),
+      clone_state: new Map()
     };
     this.batches = [];
   }
@@ -216,6 +244,7 @@ class D1Mock {
 // ===== 测试辅助 =====
 const ORIGIN = 'https://nav.example';
 const TEST_PASSWORD = crypto.randomBytes(16).toString('hex'); // 仅用于本次测试的随机口令
+const TEST_SESSION_SECRET = crypto.randomBytes(32).toString('base64url');
 const SETTINGS_KEY_COUNT = 6; // worker/index.js 的 SETTINGS_KEYS 长度
 
 // 默认 100000：Workers 运行时的 PBKDF2 迭代上限，生产环境只能用这个值
@@ -234,15 +263,22 @@ function legacyHash(password) {
 const HASH_PBKDF2 = pbkdf2Hash(TEST_PASSWORD);
 const HASH_LEGACY = legacyHash(TEST_PASSWORD);
 
-function sessionKey(token) {
-  return 'session:' + crypto.createHash('sha256').update(String(token)).digest('hex');
+function b64url(value) {
+  return Buffer.from(value).toString('base64url');
+}
+
+function signSessionToken(payload, secret = TEST_SESSION_SECRET) {
+  const body = b64url(JSON.stringify(payload));
+  const signature = crypto.createHmac('sha256', secret).update(body).digest('base64url');
+  return body + '.' + signature;
 }
 
 function makeEnv(options = {}) {
   return {
     DB: new D1Mock(),
     ADMIN_PASSWORD_HASH: options.passwordHash ?? HASH_PBKDF2,
-    ALLOWED_ORIGINS: options.allowedOrigins ?? ORIGIN
+    ALLOWED_ORIGINS: options.allowedOrigins ?? ORIGIN,
+    SESSION_SECRET: options.sessionSecret === undefined ? TEST_SESSION_SECRET : options.sessionSecret
   };
 }
 
@@ -337,7 +373,7 @@ test('health 接口返回 ok/time 且所有响应带 no-store', async () => {
   assert.ok(data.time > 0);
 });
 
-test('OPTIONS 预检无需认证直接 204，无 Origin 的非浏览器写请求放行，登出后会话失效', async () => {
+test('OPTIONS 预检无需认证直接 204，无 Origin 的非浏览器写请求放行，登出清 Cookie 且不写 D1 会话', async () => {
   const env = makeEnv();
   const preflight = await api(env, '/api/state', { method: 'OPTIONS', headers: { Origin: ORIGIN } });
   assert.equal(preflight.status, 204);
@@ -346,16 +382,16 @@ test('OPTIONS 预检无需认证直接 204，无 Origin 的非浏览器写请求
   const logged = await login(env); // 刻意不带 Origin
   assert.equal(logged.status, 200);
   const token = logged.data.token;
-  assert.ok(env.DB.meta(sessionKey(token)), '会话应按 token 哈希入库');
+  assert.equal(token.split('.').length, 2, '无状态会话应为 payload.signature 两段');
+  assert.equal(env.DB.tables.meta.size, 0, '登录不得向 D1 写入会话行');
 
   const loggedOut = await api(env, '/api/logout', { method: 'POST', token }); // 同样不带 Origin
   assert.equal(loggedOut.status, 200);
-  assert.equal(env.DB.meta(sessionKey(token)), null, '登出应吊销服务端会话');
-  const afterLogout = await api(env, '/api/state', { token });
-  assert.equal(afterLogout.status, 401, '吊销后的 token 不能再读也不能再写');
+  assert.match(loggedOut.response.headers.get('Set-Cookie') || '', /nav_session=;.*Max-Age=0/);
+  assert.equal(env.DB.tables.meta.size, 0, '登出也不得写入 D1');
 });
 
-test('登录只用 HttpOnly Cookie 下发会话（30 天），响应体里没有 token', async () => {
+test('登录只用 HttpOnly Cookie 下发无状态签名会话（30 天），响应体里没有 token，D1 不写会话', async () => {
   const env = makeEnv({ passwordHash: HASH_PBKDF2 });
   const before = Date.now();
   const raw = await api(env, '/api/login', { method: 'POST', body: { password: TEST_PASSWORD } });
@@ -373,13 +409,14 @@ test('登录只用 HttpOnly Cookie 下发会话（30 天），响应体里没有
   assert.match(cookie, /SameSite=None/);
   assert.match(cookie, /Max-Age=2592000/, '30 天内不用重新登录');
 
-  // Cookie 里的值就是会话 id；库里只存它的哈希
   const session = sessionFrom(raw.response);
   assert.ok(session.length >= 32);
-  const stored = env.DB.meta(sessionKey(session));
-  assert.ok(stored, '会话应写入 meta 表 session:<sha256(token)>');
-  assert.deepEqual(JSON.parse(stored.value), { exp: raw.data.expiresAt });
-  assert.equal(JSON.stringify([...env.DB.tables.meta.values()]).includes(session), false, '明文 token 不得入库');
+  const [payload, signature] = session.split('.');
+  assert.ok(payload && signature, 'Cookie 值应为 payload.signature');
+  const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+  assert.equal(claims.sub, 'admin');
+  assert.equal(claims.exp, raw.data.expiresAt);
+  assert.equal(env.DB.tables.meta.size, 0, '无状态会话不得写入 D1 meta 表');
 });
 
 test('只有 Cookie 一条通道：Authorization: Bearer 不再被接受', async () => {
@@ -532,97 +569,55 @@ test('extra_json 中的 url/id/title 不能覆盖卡片规范列', async () => {
   assert.equal(state.data.cards[0].badge, 'ok', '非规范字段仍应保留');
 });
 
-test('过期会话读请求返回 401，并从 meta 表删除该行', async () => {
+test('无状态会话：过期、篡改、换密钥或畸形 token 一律 401', async () => {
   const env = makeEnv();
-  const token = 'expired-token';
-  env.DB.seed('meta', {
-    key: sessionKey(token),
-    value: JSON.stringify({ exp: Date.now() - 1000 })
-  });
-  const result = await api(env, '/api/state', { token });
-  assert.equal(result.status, 401);
-  assert.match(result.data.error, /未登录/);
-  assert.equal(env.DB.meta(sessionKey(token)), null, '校验时发现过期应立即删除');
-});
+  const { token } = await login(env);
+  const ok = await api(env, '/api/state', { token });
+  assert.equal(ok.status, 200);
 
-test('登录时批量清理过期/畸形会话，但保留未过期会话', async () => {
-  const env = makeEnv();
-  const expired = 'expired-token';
-  const malformed = 'malformed-token';
-  const valid = 'valid-token';
-  env.DB.seed('meta', { key: sessionKey(expired), value: JSON.stringify({ exp: Date.now() - 1000 }) });
-  env.DB.seed('meta', { key: sessionKey(malformed), value: 'not-json' });
-  env.DB.seed('meta', { key: sessionKey(valid), value: JSON.stringify({ exp: Date.now() + 3600_000 }) });
+  const [, signature] = token.split('.');
+  const tamperedPayload = b64url(JSON.stringify({ sub: 'admin', iat: Date.now(), exp: Date.now() + 60_000 }));
+  const tampered = await api(env, '/api/state', { token: tamperedPayload + '.' + signature });
+  assert.equal(tampered.status, 401, '改 payload 必须验签失败');
 
-  const { status, data } = await login(env);
-  assert.equal(status, 200);
-  assert.equal(env.DB.meta(sessionKey(expired)), null);
-  assert.equal(env.DB.meta(sessionKey(malformed)), null);
-  assert.ok(env.DB.meta(sessionKey(valid)), '未过期会话不能被误删');
-  assert.ok(env.DB.meta(sessionKey(data.token)), '新会话应保留');
-});
-
-test('D1 first() 抛错时 /api/state 返回 503 而非 401，且不清空有效会话', async (t) => {
-  silenceErrorLogs(t);
-  const env = makeEnv();
-  const { data } = await login(env);
-  const token = data.token;
-  assert.ok(env.DB.meta(sessionKey(token)), '前置条件：会话已写入');
-
-  failD1(env.DB, 'first', 'SELECT value FROM meta WHERE key=?');
-  const result = await api(env, '/api/state', { token });
-  assert.equal(result.status, 503);
-  assert.match(result.data.error, /数据库暂时不可用/);
-  assert.equal(result.response.headers.get('Content-Type'), 'application/json; charset=utf-8');
-  assertNoStore(result.response);
-  assert.ok(env.DB.meta(sessionKey(token)), '数据库故障不应删除有效会话');
-});
-
-test('D1 正常但会话不存在、已过期或畸形时仍返回 401', async () => {
-  const env = makeEnv();
-  const missing = await api(env, '/api/state', { token: 'unknown-token' });
-  assert.equal(missing.status, 401, '无匹配行必须按未登录处理');
-  assert.match(missing.data.error, /未登录或登录已过期/);
-
-  const expired = 'expired-token';
-  env.DB.seed('meta', {
-    key: sessionKey(expired),
-    value: JSON.stringify({ exp: Date.now() - 1000 })
-  });
+  const expired = signSessionToken({ sub: 'admin', iat: Date.now() - 10_000, exp: Date.now() - 1000 });
   const expiredResult = await api(env, '/api/state', { token: expired });
-  assert.equal(expiredResult.status, 401, '已过期会话必须按未登录处理');
-  assert.equal(env.DB.meta(sessionKey(expired)), null);
+  assert.equal(expiredResult.status, 401, '过期 token 必须被拒绝');
 
-  const malformed = 'malformed-token';
-  env.DB.seed('meta', { key: sessionKey(malformed), value: 'not-json' });
-  const malformedResult = await api(env, '/api/state', { token: malformed });
-  assert.equal(malformedResult.status, 401, '畸形记录必须按未登录处理');
-  assert.equal(env.DB.meta(sessionKey(malformed)), null);
+  const wrongSecretEnv = makeEnv({ sessionSecret: crypto.randomBytes(32).toString('base64url') });
+  const wrongSecret = await api(wrongSecretEnv, '/api/state', { token });
+  assert.equal(wrongSecret.status, 401, '换 SESSION_SECRET 后旧 token 立即失效');
+
+  for (const bad of ['unknown-token', '.', 'a.b.c', '!!!.???']) {
+    const result = await api(env, '/api/state', { token: bad });
+    assert.equal(result.status, 401, `畸形 token ${bad} 必须按未登录处理`);
+  }
 });
 
-test('过期会话清理 run() 抛错时返回 503，而不是 401', async (t) => {
-  silenceErrorLogs(t);
-  const env = makeEnv();
-  const token = 'expired-token';
-  env.DB.seed('meta', {
-    key: sessionKey(token),
-    value: JSON.stringify({ exp: Date.now() - 1000 })
-  });
-  failD1(env.DB, 'run', 'DELETE FROM meta WHERE key=?');
+test('缺少或过短的 SESSION_SECRET 返回 500 配置错误，而不是静默未登录', async () => {
+  const missing = makeEnv();
+  delete missing.SESSION_SECRET;
+  const loginResult = await login(missing);
+  assert.equal(loginResult.status, 500);
+  assert.match(loginResult.data.error, /SESSION_SECRET/);
 
-  const result = await api(env, '/api/state', { token });
-  assert.equal(result.status, 503);
-  assert.match(result.data.error, /数据库暂时不可用/);
+  const shortEnv = makeEnv({ sessionSecret: 'too-short' });
+  const { token } = await login(makeEnv());
+  const protectedResult = await api(shortEnv, '/api/state', { token });
+  assert.equal(protectedResult.status, 500);
+  assert.match(protectedResult.data.error, /SESSION_SECRET/);
 });
 
-test('登录时扫描过期会话 all() 抛错时返回 503，不降级为 500', async (t) => {
-  silenceErrorLogs(t);
+test('登出不写 D1，仅下发清除 Cookie', async () => {
   const env = makeEnv();
-  failD1(env.DB, 'all', 'SELECT key, value FROM meta WHERE key LIKE ?');
-
-  const result = await login(env);
-  assert.equal(result.status, 503);
-  assert.match(result.data.error, /数据库暂时不可用/);
+  const { token } = await login(env);
+  const result = await api(env, '/api/logout', { method: 'POST', token, headers: { Origin: ORIGIN } });
+  assert.equal(result.status, 200);
+  assert.equal(result.data.ok, true);
+  const cookie = result.response.headers.get('Set-Cookie') || '';
+  assert.match(cookie, /nav_session=;/);
+  assert.match(cookie, /Max-Age=0/);
+  assert.equal(env.DB.tables.meta.size, 0, '登出不得写入会话表');
 });
 
 test('请求体超过 1MB 返回 413（声明长度与实际长度均校验）', async () => {
@@ -782,6 +777,110 @@ test('整包 PUT 带着过期的 baseUpdatedAt 时返回 409 且不覆盖', asyn
   });
   assert.equal(fresh.status, 200);
   assert.deepEqual(JSON.parse(env.DB.get('settings', 'engine').value), 'baidu');
+});
+
+test('clone 状态接口需要登录，D1 为空时返回 exists=false', async () => {
+  const env = makeEnv();
+  const unauth = await api(env, '/api/clone/state');
+  assert.equal(unauth.status, 401);
+  const { token } = await login(env);
+  const empty = await api(env, '/api/clone/state', { token });
+  assert.equal(empty.status, 200);
+  assert.deepEqual(empty.data, { exists: false, cards: null, sites: null, updatedAt: 0 });
+});
+
+test('clone 状态整包 PUT 写入 D1 clone_state，GET 可读回；不带 base 视为覆盖', async (t) => {
+  const clock = useFakeClock(t);
+  const env = makeEnv();
+  const { token } = await login(env);
+  const payload = {
+    cards: [
+      { type: 'anniv', name: '纪念日' },
+      { type: 'folder', name: '文件夹', items: [['爱奇艺', '013.png', 'https://www.iqiyi.com']] },
+      { type: 'custom', t: 'GitHub', s: 'https://github.com', url: 'https://github.com', icon: '003.png' }
+    ],
+    sites: [['淘宝', '010.png', 'https://www.taobao.com']]
+  };
+  const saved = await api(env, '/api/clone/state', { method: 'PUT', body: payload, token });
+  assert.equal(saved.status, 200);
+  assert.equal(saved.data.ok, true);
+  assert.equal(saved.data.updatedAt, clock.value);
+  const row = env.DB.get('clone_state', 'default');
+  assert.ok(row, '应写入 clone_state default 行');
+  assert.equal(JSON.parse(row.data).cards.length, 3);
+
+  const got = await api(env, '/api/clone/state', { token });
+  assert.equal(got.status, 200);
+  assert.equal(got.data.exists, true);
+  assert.deepEqual(got.data.cards, payload.cards);
+  assert.deepEqual(got.data.sites, payload.sites);
+  assert.equal(got.data.updatedAt, clock.value);
+
+  clock.advance(10);
+  const overwritten = await api(env, '/api/clone/state', { method: 'PUT', body: { cards: [], sites: [] }, token });
+  assert.equal(overwritten.status, 200);
+  assert.equal(overwritten.data.updatedAt, clock.value);
+  const after = await api(env, '/api/clone/state', { token });
+  assert.equal(after.data.cards.length, 0);
+});
+
+test('clone 状态带 baseUpdatedAt 时原子乐观锁：过期返回 409 且不覆盖，最新版本可写', async (t) => {
+  const clock = useFakeClock(t);
+  const env = makeEnv();
+  const { token } = await login(env);
+  const first = await api(env, '/api/clone/state', { method: 'PUT', body: { cards: [], sites: [] }, token });
+  const v1 = first.data.updatedAt;
+
+  clock.advance(1000);
+  const other = await api(env, '/api/clone/state', {
+    method: 'PUT', body: { cards: [{ type: 'weather' }], sites: [], baseUpdatedAt: v1 }, token
+  });
+  assert.equal(other.status, 200);
+  const v2 = other.data.updatedAt;
+  assert.ok(v2 > v1);
+
+  clock.advance(1000);
+  const stale = await api(env, '/api/clone/state', {
+    method: 'PUT', body: { cards: [{ type: 'calendar' }], sites: [], baseUpdatedAt: v1 }, token
+  });
+  assert.equal(stale.status, 409);
+  assert.match(stale.data.error, /已在别处更新/);
+  assert.equal(stale.data.updatedAt, v2);
+  assert.equal(JSON.parse(env.DB.get('clone_state', 'default').data).cards[0].type, 'weather', '冲突请求不能覆盖');
+
+  const fresh = await api(env, '/api/clone/state', {
+    method: 'PUT', body: { cards: [{ type: 'calendar' }], sites: [], baseUpdatedAt: v2 }, token
+  });
+  assert.equal(fresh.status, 200);
+  assert.equal(JSON.parse(env.DB.get('clone_state', 'default').data).cards[0].type, 'calendar');
+
+  const emptyEnv = makeEnv();
+  const emptyLogin = await login(emptyEnv);
+  const missing = await api(emptyEnv, '/api/clone/state', {
+    method: 'PUT', body: { cards: [], sites: [], baseUpdatedAt: 12345 }, token: emptyLogin.token
+  });
+  assert.equal(missing.status, 409);
+  assert.equal(missing.data.updatedAt, 0);
+});
+
+test('clone 状态校验卡片/文件夹/站点 URL 与图标路径，超限或危险协议返回 400/413', async () => {
+  const env = makeEnv();
+  const { token } = await login(env);
+  const cases = [
+    ['javascript url card', { cards: [{ type: 'custom', url: 'javascript:alert(1)' }], sites: [] }, 400],
+    ['bad size', { cards: [{ type: 'tool', size: 'xl' }], sites: [] }, 400],
+    ['bad icon path', { cards: [{ type: 'tool', icon: '../secret.png' }], sites: [] }, 400],
+    ['javascript folder item', { cards: [{ type: 'folder', items: [['a', '001.png', 'javascript:alert(1)']] }], sites: [] }, 400],
+    ['bad site url', { cards: [], sites: [['淘宝', '010.png', 'ftp://example.test']] }, 400],
+    ['bad site shape', { cards: [], sites: [['淘宝', '010.png']] }, 400],
+    ['too many cards', { cards: Array.from({ length: 501 }, () => ({ type: 'tool' })), sites: [] }, 413],
+    ['too many sites', { cards: [], sites: Array.from({ length: 201 }, () => ['s', '001.png', 'https://a.example']) }, 413]
+  ];
+  for (const [name, body, expected] of cases) {
+    const result = await api(env, '/api/clone/state', { method: 'PUT', body, token });
+    assert.equal(result.status, expected, name);
+    assert.equal(env.DB.get('clone_state', 'default'), null, `${name} 不应写库`);
+  }
 });
 
 test('已删除的接口一律 404', async () => {
